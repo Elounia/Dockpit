@@ -24,7 +24,7 @@ from pathlib import Path
 from collections import deque
 from contextlib import closing
 from . import __version__
-from .history import HostSampler, TieredHistory
+from .history import HostSampler, TieredHistory, ContainerHistoryRecorder
 from .gpu import get_gpu_metrics, attach_container_gpu
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +40,7 @@ if not 0.5 <= POLL_INTERVAL <= 3600:
 MAX_LOG_BYTES = 1024 * 1024
 STALE_AFTER = max(30, POLL_INTERVAL * 3)
 history = TieredHistory()
+container_history = ContainerHistoryRecorder()
 host_sampler = HostSampler()
 host_sample = {}
 api_slots = threading.BoundedSemaphore(4)
@@ -285,44 +286,175 @@ def get_block_devices():
         return _hw_cache["disks"]
 
     devices = []
+
+    # 1. Device by-id mapping (find persistent, human-readable IDs like ata-... or nvme-...)
+    dev_by_id_path = None
+    for cand in (
+        os.path.join(ROOT_DIR, "dev/disk/by-id") if ROOT_DIR != "/" else "/dev/disk/by-id",
+        "/host/root/dev/disk/by-id",
+        "/dev/disk/by-id"
+    ):
+        if os.path.exists(cand):
+            dev_by_id_path = cand
+            break
+
     by_id = {}
-    dev_by_id_path = os.path.join(ROOT_DIR, "dev/disk/by-id") if ROOT_DIR != "/" else "/dev/disk/by-id"
-    if os.path.exists(dev_by_id_path):
+    if dev_by_id_path:
         try:
-            for entry in os.listdir(dev_by_id_path):
-                full = os.path.realpath(os.path.join(dev_by_id_path, entry))
-                if full not in by_id:
-                    by_id[full] = entry
+            def _id_score(name):
+                score = 0
+                if name.startswith(("ata-", "nvme-", "scsi-")):
+                    score += 10
+                if not name.startswith(("wwn-", "eui-")):
+                    score += 5
+                if not name.endswith("_1"):
+                    score += 2
+                return score
+
+            for entry in sorted(os.listdir(dev_by_id_path)):
+                link_path = os.path.join(dev_by_id_path, entry)
+                try:
+                    target_name = os.path.basename(os.readlink(link_path))
+                    p_dev = f"/dev/{target_name}"
+                    if p_dev not in by_id or _id_score(entry) > _id_score(by_id[p_dev]):
+                        by_id[p_dev] = entry
+                except Exception:
+                    pass
         except Exception:
             pass
+
+    # 2. Udev database lookup helper
+    udev_data_dir = None
+    for cand in (
+        os.path.join(ROOT_DIR, "run/udev/data") if ROOT_DIR != "/" else "/run/udev/data",
+        "/host/root/run/udev/data",
+        "/run/udev/data"
+    ):
+        if os.path.exists(cand):
+            udev_data_dir = cand
+            break
+
+    def _read_udev_info(b_or_p_path):
+        dev_file = os.path.join(b_or_p_path, "dev")
+        info = {}
+        if not udev_data_dir or not os.path.exists(dev_file):
+            return info
+        try:
+            with open(dev_file) as f:
+                dev_num = f.read().strip()
+            ufile = os.path.join(udev_data_dir, f"b{dev_num}")
+            if os.path.exists(ufile):
+                with open(ufile) as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("E:"):
+                            k, _, v = line[2:].partition("=")
+                            info[k] = v
+        except Exception:
+            pass
+        return info
+
+    # 3. Mounts & mountinfo mapping
+    mount_candidates = [
+        os.path.join(PROC_DIR, "1/mountinfo"),
+        os.path.join(PROC_DIR, "mountinfo"),
+        "/proc/1/mountinfo",
+        "/proc/mountinfo",
+        os.path.join(PROC_DIR, "1/mounts"),
+        os.path.join(PROC_DIR, "mounts"),
+        "/proc/1/mounts",
+        "/proc/mounts",
+    ]
 
     mounts = {}
-    mounts_file = os.path.join(PROC_DIR, "mounts")
-    if os.path.exists(mounts_file):
+    for cand in mount_candidates:
+        if not os.path.exists(cand):
+            continue
         try:
-            with open(mounts_file) as f:
-                for line in f:
-                    parts = line.split()
-                    if len(parts) >= 3 and parts[0].startswith("/dev/"):
-                        dev = parts[0]
-                        mp = parts[1]
-                        fstype = parts[2]
-                        if dev not in mounts or len(mp) < len(mounts[dev]["mount"]):
-                            mounts[dev] = {"mount": mp, "fstype": fstype}
+            with open(cand) as f:
+                lines = f.readlines()
+            is_mountinfo = "mountinfo" in cand
+            for line in lines:
+                parts = line.split()
+                if is_mountinfo:
+                    try:
+                        sep_idx = parts.index("-")
+                    except ValueError:
+                        continue
+                    fs_root = parts[3]
+                    mp = parts[4]
+                    fstype = parts[sep_idx + 1]
+                    dev = parts[sep_idx + 2]
+                    mount_id = int(parts[0]) if parts[0].isdigit() else 999999
+                else:
+                    if len(parts) < 3:
+                        continue
+                    dev = parts[0]
+                    mp = parts[1]
+                    fstype = parts[2]
+                    fs_root = "/"
+                    mount_id = 999999
+
+                if not dev.startswith("/dev/"):
+                    continue
+                # Skip container-internal and overlay mounts
+                if mp in ("/etc/hosts", "/etc/hostname", "/etc/resolv.conf"):
+                    continue
+                if any(x in mp for x in ("/var/lib/docker/overlay2", "/var/lib/docker/containers", "/containerd/")):
+                    continue
+
+                # Clean host mp if running with ROOT_DIR prefix in mount table
+                host_mp = mp
+                if ROOT_DIR != "/" and host_mp.startswith(ROOT_DIR.rstrip("/") + "/"):
+                    host_mp = host_mp[len(ROOT_DIR.rstrip("/")):]
+                elif host_mp == ROOT_DIR:
+                    host_mp = "/"
+
+                is_root_fs = (fs_root == "/")
+
+                # Prioritize:
+                # 1. is_root_fs (mount of partition root rather than sub-bind mount)
+                # 2. Shorter mount point path
+                # 3. Lower mount ID (original mount)
+                if dev not in mounts:
+                    mounts[dev] = {
+                        "mount": host_mp,
+                        "raw_mp": mp,
+                        "fstype": fstype,
+                        "is_root_fs": is_root_fs,
+                        "mount_id": mount_id
+                    }
+                else:
+                    curr = mounts[dev]
+                    if not curr["is_root_fs"] and is_root_fs:
+                        mounts[dev] = {"mount": host_mp, "raw_mp": mp, "fstype": fstype, "is_root_fs": is_root_fs, "mount_id": mount_id}
+                    elif curr["is_root_fs"] == is_root_fs:
+                        if len(host_mp) < len(curr["mount"]) or (len(host_mp) == len(curr["mount"]) and mount_id < curr["mount_id"]):
+                            mounts[dev] = {"mount": host_mp, "raw_mp": mp, "fstype": fstype, "is_root_fs": is_root_fs, "mount_id": mount_id}
+            if mounts:
+                break
         except Exception:
             pass
 
-    sys_block_dir = os.path.join(ROOT_DIR, "sys/block") if ROOT_DIR != "/" else "/sys/block"
-    if not os.path.exists(sys_block_dir) and os.path.exists("/sys/block"):
-        sys_block_dir = "/sys/block"
+    # 4. Sys block inspection
+    sys_block_dir = None
+    for cand in (
+        "/host/sys/block",
+        os.path.join(ROOT_DIR, "sys/block") if ROOT_DIR != "/" else "/sys/block",
+        "/sys/block"
+    ):
+        if os.path.exists(cand):
+            sys_block_dir = cand
+            break
 
-    if os.path.exists(sys_block_dir):
+    if sys_block_dir and os.path.exists(sys_block_dir):
         try:
             for b in sorted(os.listdir(sys_block_dir)):
                 if b.startswith(("loop", "ram", "dm-")):
                     continue
                 b_path = os.path.join(sys_block_dir, b)
                 dev_path = os.path.join(b_path, "device")
+                b_udev = _read_udev_info(b_path)
 
                 model = ""
                 for mf in (os.path.join(dev_path, "model"), os.path.join(b_path, "model")):
@@ -333,6 +465,8 @@ def get_block_devices():
                             break
                         except Exception:
                             pass
+                if not model:
+                    model = b_udev.get("ID_MODEL", "")
 
                 serial = ""
                 for sf in (os.path.join(dev_path, "serial"), os.path.join(b_path, "serial")):
@@ -343,6 +477,24 @@ def get_block_devices():
                             break
                         except Exception:
                             pass
+
+                # SCSI VPD Page 0x80 (Unit Serial Number) for SATA / SCSI drives
+                if not serial:
+                    vpd = os.path.join(dev_path, "vpd_pg80")
+                    if os.path.exists(vpd):
+                        try:
+                            with open(vpd, "rb") as f:
+                                vdata = f.read()
+                                if len(vdata) >= 4 and vdata[1] == 0x80:
+                                    plen = int.from_bytes(vdata[2:4], "big")
+                                    ser = vdata[4:4 + plen].decode("latin1", errors="ignore").strip()
+                                    if ser:
+                                        serial = ser
+                        except Exception:
+                            pass
+
+                if not serial:
+                    serial = b_udev.get("ID_SERIAL_SHORT") or b_udev.get("ID_SCSI_SERIAL") or ""
 
                 rot = "NVMe SSD" if "nvme" in b else "SSD"
                 rot_file = os.path.join(b_path, "queue/rotational")
@@ -369,8 +521,11 @@ def get_block_devices():
                 for p in sorted(os.listdir(b_path)):
                     if p.startswith(b) and p != b:
                         p_dev = f"/dev/{p}"
+                        p_path = os.path.join(b_path, p)
+                        p_udev = _read_udev_info(p_path)
+
                         p_size = 0
-                        p_size_file = os.path.join(b_path, p, "size")
+                        p_size_file = os.path.join(p_path, "size")
                         if os.path.exists(p_size_file):
                             try:
                                 with open(p_size_file) as f:
@@ -380,12 +535,48 @@ def get_block_devices():
 
                         m_info = mounts.get(p_dev, {})
                         mount_pt = m_info.get("mount", "")
-                        fstype = m_info.get("fstype", "")
+                        fstype = m_info.get("fstype", "") or p_udev.get("ID_FS_TYPE", "")
 
                         usage = None
                         if mount_pt:
+                            target_path = os.path.join(ROOT_DIR, mount_pt.lstrip("/")) if ROOT_DIR != "/" else mount_pt
+                            if os.path.exists(target_path):
+                                try:
+                                    u = shutil.disk_usage(target_path)
+                                    usage = {
+                                        "total_bytes": u.total,
+                                        "total_formatted": format_bytes(u.total),
+                                        "used_bytes": u.used,
+                                        "used_formatted": format_bytes(u.used),
+                                        "free_bytes": u.free,
+                                        "free_formatted": format_bytes(u.free),
+                                        "pct": round((u.used / max(1, u.total)) * 100.0, 1)
+                                    }
+                                except Exception:
+                                    pass
+
+                        parts.append({
+                            "name": p,
+                            "device": p_dev,
+                            "size_bytes": p_size,
+                            "size_formatted": format_bytes(p_size),
+                            "mount": mount_pt,
+                            "fstype": fstype,
+                            "usage": usage,
+                            "id": by_id.get(p_dev, p_udev.get("ID_PART_ENTRY_UUID", p))
+                        })
+
+                # Handle whole unpartitioned disk that is directly mounted
+                if not parts and f"/dev/{b}" in mounts:
+                    m_info = mounts[f"/dev/{b}"]
+                    mount_pt = m_info.get("mount", "")
+                    fstype = m_info.get("fstype", "") or b_udev.get("ID_FS_TYPE", "")
+                    usage = None
+                    if mount_pt:
+                        target_path = os.path.join(ROOT_DIR, mount_pt.lstrip("/")) if ROOT_DIR != "/" else mount_pt
+                        if os.path.exists(target_path):
                             try:
-                                u = shutil.disk_usage(os.path.join(ROOT_DIR, mount_pt.lstrip("/")))
+                                u = shutil.disk_usage(target_path)
                                 usage = {
                                     "total_bytes": u.total,
                                     "total_formatted": format_bytes(u.total),
@@ -397,17 +588,16 @@ def get_block_devices():
                                 }
                             except Exception:
                                 pass
-
-                        parts.append({
-                            "name": p,
-                            "device": p_dev,
-                            "size_bytes": p_size,
-                            "size_formatted": format_bytes(p_size),
-                            "mount": mount_pt,
-                            "fstype": fstype,
-                            "usage": usage,
-                            "id": by_id.get(p_dev, p)
-                        })
+                    parts.append({
+                        "name": b,
+                        "device": f"/dev/{b}",
+                        "size_bytes": size_bytes,
+                        "size_formatted": format_bytes(size_bytes),
+                        "mount": mount_pt,
+                        "fstype": fstype,
+                        "usage": usage,
+                        "id": disk_id
+                    })
 
                 devices.append({
                     "device": f"/dev/{b}",
@@ -521,9 +711,12 @@ def get_system_metrics():
     if SECONDARY_STORAGE_PATH and os.path.exists(SECONDARY_STORAGE_PATH):
         try:
             du_data = shutil.disk_usage(SECONDARY_STORAGE_PATH)
+            display_mount = SECONDARY_STORAGE_PATH
+            if ROOT_DIR != "/" and display_mount.startswith(ROOT_DIR.rstrip("/") + "/"):
+                display_mount = display_mount[len(ROOT_DIR.rstrip("/")):]
             data_disk = {
                 "name": SECONDARY_STORAGE_LABEL,
-                "mount": SECONDARY_STORAGE_PATH,
+                "mount": display_mount,
                 "type": "Secondary Storage",
                 "total_bytes": du_data.total,
                 "used_bytes": du_data.used,
@@ -583,6 +776,15 @@ def docker_json(path, limit=16 * 1024 * 1024):
         return json.loads(body)
 
 
+def capitalize_name(s):
+    if not s or not isinstance(s, str):
+        return ""
+    s = s.strip().lstrip("/")
+    if not s:
+        return ""
+    return s[0].upper() + s[1:]
+
+
 def container_metadata(c):
     labels = c.get("Labels") or {}
     name = (c.get("Names") or [c["Id"][:12]])[0].lstrip("/")
@@ -607,7 +809,7 @@ def container_metadata(c):
         icon = "fa-cube"
     return {
         "id": c["Id"][:12], "full_id": c["Id"], "name": name,
-        "display_name": labels.get("dockpit.name", name)[:120], "url": url, "icon": icon,
+        "display_name": capitalize_name(labels.get("dockpit.name", name)[:120]), "url": url, "icon": icon,
         "stack": labels.get("dockpit.stack", "").strip()[:120] or labels.get("com.docker.compose.project") or labels.get("com.docker.stack.namespace") or "Standalone",
         "stack_source": "label" if labels.get("dockpit.stack", "").strip() else "compose" if labels.get("com.docker.compose.project") else "swarm" if labels.get("com.docker.stack.namespace") else "standalone",
         "compose_project": labels.get("com.docker.compose.project", ""),
@@ -664,6 +866,7 @@ def fetch_single_container_stats(c, host_mem_bytes, cpus):
 def aggregate_snapshot(rows, system, backend):
     attach_container_gpu(rows, system.get("gpu", {}), PROC_DIR)
     group_standalone_containers(rows)
+    container_history.record_snapshot(rows, time.time())
     stacks = {}
     for row in rows:
         stack = stacks.setdefault(row["stack"], {"name": row["stack"], "containers": [], "total_cpu": 0, "total_mem_bytes": 0, "total_pids": 0, "healthy_count": 0, "total_containers": 0})
@@ -1037,7 +1240,7 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                 return
             self.send_body(target.read_bytes(), types[target.suffix])
             return
-        if path in ("/healthz", "/readyz", "/api/diagnostics", "/api/history", "/api/stats"):
+        if path in ("/healthz", "/readyz", "/api/diagnostics", "/api/history", "/api/history/container", "/api/history/stack", "/api/stats"):
             with cache_lock:
                 data = dict(cached_data)
                 status = dict(poll_status)
@@ -1049,6 +1252,50 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                 self.send_json({"status": "ok", "version": __version__})
             elif path == "/readyz":
                 self.send_json({"ready": not stale, "stale": stale}, 503 if stale else 200)
+            elif path == "/api/history/container" or (path == "/api/history" and "container" in params):
+                name = params.get("name", [params.get("container", [""])[0]])[0]
+                try:
+                    since = float(params.get("since", ["0"])[0])
+                    range_sec = int(params.get("range", ["3600"])[0])
+                    if not 0 <= since <= time.time() + 60 or range_sec <= 0:
+                        raise ValueError()
+                except ValueError:
+                    self.send_json({"error": "Invalid history cursor or range"}, 400)
+                    return
+                with cache_lock:
+                    host_mem_total = sampled_host.get("mem_total_bytes") or data.get("system", {}).get("mem_total_bytes") or 0
+                    res = container_history.get_container_history(name, time.time(), range_sec, since)
+                if res is None:
+                    self.send_json({"error": "Container not found", "points": [], "cursor": 0}, 404)
+                else:
+                    res["capacity"] = {
+                        "cpu_threads": data.get("system", {}).get("cpus") or os.cpu_count() or 1,
+                        "memory_bytes": host_mem_total or None,
+                        "mem_limit_bytes": res.get("mem_limit_bytes") or None,
+                        "has_custom_limit": bool(res.get("mem_limit_bytes") and host_mem_total and res.get("mem_limit_bytes") < host_mem_total),
+                    }
+                    self.send_json(res)
+            elif path == "/api/history/stack" or (path == "/api/history" and "stack" in params):
+                name = params.get("name", [params.get("stack", [""])[0]])[0]
+                try:
+                    since = float(params.get("since", ["0"])[0])
+                    range_sec = int(params.get("range", ["3600"])[0])
+                    if not 0 <= since <= time.time() + 60 or range_sec <= 0:
+                        raise ValueError()
+                except ValueError:
+                    self.send_json({"error": "Invalid history cursor or range"}, 400)
+                    return
+                with cache_lock:
+                    host_mem_total = sampled_host.get("mem_total_bytes") or data.get("system", {}).get("mem_total_bytes") or 0
+                    res = container_history.get_stack_history(name, time.time(), range_sec, since)
+                if res is None:
+                    self.send_json({"error": "Stack not found", "points": [], "cursor": 0}, 404)
+                else:
+                    res["capacity"] = {
+                        "cpu_threads": data.get("system", {}).get("cpus") or os.cpu_count() or 1,
+                        "memory_bytes": host_mem_total or None,
+                    }
+                    self.send_json(res)
             elif path == "/api/history":
                 try:
                     since = float(params.get("since", ["0"])[0])

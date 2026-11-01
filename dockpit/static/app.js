@@ -1,6 +1,12 @@
 function escapeHtml(value) {
     return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[ch]));
 }
+function capitalize(str) {
+    if (!str || typeof str !== 'string') return '';
+    const s = str.trim().replace(/^\/+/, '');
+    if (!s) return '';
+    return s.charAt(0).toUpperCase() + s.slice(1);
+}
 function escapedView(value) {
     if (typeof value === 'string') return escapeHtml(value);
     if (Array.isArray(value)) return value.map(escapedView);
@@ -21,7 +27,7 @@ function savePreferences() {
 }
 const preferences = loadPreferences();
 let latestData = null;
-const stackAssignments = new Map(Object.entries(preferences.stackAssignments || {}).filter(([name, stack]) => typeof stack === 'string' && stack.trim() && stack.length <= 120));
+const stackAssignments = new Map(Object.entries(preferences.stackAssignments || {}).filter(([name, stack]) => typeof stack === 'string' && stack.trim() && stack.length <= 120).map(([name, stack]) => [name, capitalize(stack)]));
 let modalGeneration = 0;
 let modalPreviousFocus = null;
 let autoRefresh = true;
@@ -170,11 +176,13 @@ function renderPortChips(portsStr) {
 }
 
 function findContainer(name) {
+    if (!name) return null;
     const data = dashboardData();
     if (!data || !data.stacks) return null;
+    const q = String(name).toLowerCase();
     for (const stack of Object.values(data.stacks)) {
         for (const c of stack.containers || []) {
-            if (c.name === name || c.display_name === name) return c;
+            if (c.name === name || c.display_name === name || (c.name && c.name.toLowerCase() === q) || (c.display_name && c.display_name.toLowerCase() === q)) return c;
         }
     }
     return null;
@@ -390,9 +398,9 @@ function renderCpuDetailsModal(sys, cpu) {
         <tr class="border-b border-slate-800/60 hover:bg-slate-800/30 font-mono text-xs">
             <td class="py-2.5 px-3 font-medium text-white flex items-center gap-2">
                 <span class="w-2 h-2 rounded-full ${c.health === 'unhealthy' ? 'bg-rose-400' : 'bg-emerald-400'}"></span>
-                <span class="truncate max-w-[200px] cursor-pointer hover:text-indigo-400" data-action="inspect" data-value="${c.name}">${c.name}</span>
+                <span class="truncate max-w-[200px] cursor-pointer hover:text-indigo-400" data-action="inspect" data-value="${c.name}">${escapeHtml(capitalize(c.display_name || c.name))}</span>
             </td>
-            <td class="py-2.5 px-3 text-slate-400">${c.stack}</td>
+            <td class="py-2.5 px-3 text-slate-400">${escapeHtml(capitalize(c.stack))}</td>
             <td class="py-2.5 px-3 text-amber-300 font-bold">${c.cpu_perc.toFixed(1)}%</td>
             <td class="py-2.5 px-3 text-slate-400">${c.pids}</td>
             <td class="py-2.5 px-3 text-right">
@@ -503,9 +511,9 @@ function renderMemoryDetailsModal(sys, mem) {
         <tr class="border-b border-slate-800/60 hover:bg-slate-800/30 font-mono text-xs">
             <td class="py-2.5 px-3 font-medium text-white flex items-center gap-2">
                 <span class="w-2 h-2 rounded-full ${c.health === 'unhealthy' ? 'bg-rose-400' : 'bg-purple-400'}"></span>
-                <span class="truncate max-w-[200px] cursor-pointer hover:text-indigo-400" data-action="inspect" data-value="${c.name}">${c.name}</span>
+                <span class="truncate max-w-[200px] cursor-pointer hover:text-indigo-400" data-action="inspect" data-value="${c.name}">${escapeHtml(capitalize(c.display_name || c.name))}</span>
             </td>
-            <td class="py-2.5 px-3 text-slate-400">${c.stack}</td>
+            <td class="py-2.5 px-3 text-slate-400">${escapeHtml(capitalize(c.stack))}</td>
             <td class="py-2.5 px-3 text-purple-300 font-bold">${c.mem_used_formatted}</td>
             <td class="py-2.5 px-3 text-slate-400">${c.has_custom_limit ? c.mem_limit_formatted : 'Host RAM'}</td>
             <td class="py-2.5 px-3 text-right">
@@ -660,7 +668,10 @@ function renderStorageDetailsModal(sys, storage) {
                         <span class="truncate max-w-sm text-slate-500" title="${p.id || ''}">ID: ${p.id || p.name}</span>
                     </div>
                     ` : `
-                    <div class="text-[11px] text-slate-500 font-mono">Size: ${p.size_formatted}</div>
+                    <div class="flex justify-between text-[11px] text-slate-500 font-mono">
+                        <span>Size: ${p.size_formatted}</span>
+                        <span class="truncate max-w-sm text-slate-500" title="${p.id || ''}">ID: ${p.id || p.name}</span>
+                    </div>
                     `}
                 </div>
                 `;
@@ -866,8 +877,15 @@ function dashboardData() {
     const stacks = new Map();
     for (const source of Object.values(latestData.stacks || {})) {
         for (const original of source.containers || []) {
-            const name = stackAssignments.get(original.name) || original.stack || source.name;
-            const c = {...original, stack: name, stack_source: stackAssignments.has(original.name) ? 'manual' : original.stack_source};
+            const rawStack = stackAssignments.get(original.name) || original.stack || source.name;
+            const name = capitalize(rawStack);
+            const displayName = capitalize(original.display_name || original.name);
+            const c = {
+                ...original,
+                stack: name,
+                display_name: displayName,
+                stack_source: stackAssignments.has(original.name) ? 'manual' : original.stack_source
+            };
             if (!stacks.has(name)) stacks.set(name, {name, containers: [], total_cpu: 0, total_mem_bytes: 0, total_pids: 0, healthy_count: 0, total_containers: 0});
             const stack = stacks.get(name);
             stack.containers.push(c);
@@ -889,7 +907,7 @@ function dashboardData() {
 function organizeStacks(preselect = '') {
     if (!latestData) return;
     const data = dashboardData();
-    const containers = Object.values(data.stacks).flatMap(s => s.containers).sort((a, b) => a.name.localeCompare(b.name));
+    const containers = Object.values(data.stacks).flatMap(s => s.containers).sort((a, b) => (a.display_name || a.name).localeCompare(b.display_name || b.name));
     const reasons = {label: 'Stack label', compose: 'Compose project', swarm: 'Swarm stack', image: 'Same image', standalone: 'No stack metadata', manual: 'Your choice'};
     openModal('Organize stacks', 'Select containers, then choose an existing stack or create one.', `
         <div class="space-y-3">
@@ -903,15 +921,19 @@ function organizeStacks(preselect = '') {
                 <span id="stackSelection" role="status"></span>
             </div>
             <div id="stackChoices" class="stack-choices border border-slate-800 rounded-xl divide-y divide-slate-800">
-                ${containers.map(c => `<label class="stack-choice flex items-center gap-3 p-3 cursor-pointer hover:bg-slate-800" data-search="${escapeHtml([c.name, c.stack, c.image].join(' ').toLowerCase())}">
+                ${containers.map(c => {
+                    const displayName = capitalize(c.display_name || c.name);
+                    const stackName = capitalize(c.stack);
+                    return `<label class="stack-choice flex items-center gap-3 p-3 cursor-pointer hover:bg-slate-800" data-search="${escapeHtml([displayName, c.name, stackName, c.image].join(' ').toLowerCase())}">
                     <input type="checkbox" value="${escapeHtml(c.name)}" ${c.name === preselect ? 'checked' : ''}>
-                    <span class="min-w-0"><strong class="block text-sm text-white break-all">${escapeHtml(c.name)}</strong>
-                    <span class="block text-xs text-slate-400 break-all">${escapeHtml(c.stack)} · ${reasons[c.stack_source] || 'Automatic'} · ${escapeHtml(c.image)}</span></span>
-                </label>`).join('')}
+                    <span class="min-w-0"><strong class="block text-sm text-white break-all">${escapeHtml(displayName)}</strong>
+                    <span class="block text-xs text-slate-400 break-all">${escapeHtml(stackName)} · ${reasons[c.stack_source] || 'Automatic'} · ${escapeHtml(c.image)}</span></span>
+                </label>`;
+                }).join('')}
             </div>
             <label class="block text-sm text-slate-300">Destination stack
                 <input id="stackDestination" maxlength="120" list="stackNames" class="w-full mt-1 p-2 rounded-lg bg-slate-950 border border-slate-700" placeholder="Choose a stack or type a new name">
-                <datalist id="stackNames">${Object.keys(data.stacks).sort().map(name => `<option value="${escapeHtml(name)}"></option>`).join('')}</datalist>
+                <datalist id="stackNames">${Object.keys(data.stacks).sort().map(name => `<option value="${escapeHtml(capitalize(name))}"></option>`).join('')}</datalist>
             </label>
             <div class="flex flex-wrap gap-2">
                 <button data-action="stack-assign" class="px-3 py-2 text-sm rounded-lg bg-indigo-600 text-white">Move selected</button>
@@ -935,7 +957,7 @@ function updateStackSelection() {
 
 function assignStack(reset = false) {
     const selected = [...document.querySelectorAll('#stackChoices input:checked')];
-    const destination = document.getElementById('stackDestination').value.trim();
+    const destination = capitalize(document.getElementById('stackDestination').value.trim());
     if (!selected.length || (!reset && !destination)) {
         document.getElementById('stackFeedback').textContent = !selected.length ? 'Select at least one container.' : 'Enter a stack name.';
         return;
@@ -955,8 +977,13 @@ function assignStack(reset = false) {
     closeModal();
 }
 
-// Stable list ordering state
+// Stable list ordering and usage graphs state
 const renderedStacks = new Map();
+const openStackUsages = new Set();
+const activeStackCharts = new Map();
+let containerChart = null;
+let activeDrawerContainerName = null;
+let activeDrawerTab = 'usage';
 let currentStackOrder = [];
 let pendingStackOrder = null;
 let lastOrderEvalTime = 0;
@@ -966,7 +993,7 @@ let hasInitialRendered = false;
 function isUserEngaged() {
     const hasExpanded = expandedStacks.size > 0;
     const modalOpen = !document.getElementById('modalOverlay').classList.contains('hidden');
-    const hasOpenUsage = (typeof openStackUsages !== 'undefined' && openStackUsages.size > 0);
+    const hasOpenUsage = openStackUsages.size > 0;
     return hasExpanded || modalOpen || hasOpenUsage || isPointerOverList;
 }
 
@@ -985,7 +1012,7 @@ function checkAutoResort() {
 
 function hysteresisSort(items, prevKeyOrder, sortBy) {
     if (sortBy === 'name') {
-        return [...items].sort((a, b) => a.name.localeCompare(b.name));
+        return [...items].sort((a, b) => (a.display_name || a.name).localeCompare(b.display_name || b.name));
     }
     const getVal = item => {
         if (sortBy === 'cpu') return item.total_cpu ?? item.cpu_perc ?? 0;
@@ -1003,7 +1030,7 @@ function hysteresisSort(items, prevKeyOrder, sortBy) {
         if (hasA && hasB) return prevIndexMap.get(a.key) - prevIndexMap.get(b.key);
         if (hasA) return -1;
         if (hasB) return 1;
-        return getVal(b) - getVal(a) || a.name.localeCompare(b.name);
+        return getVal(b) - getVal(a) || (a.display_name || a.name).localeCompare(b.display_name || b.name);
     });
 
     let changed = true;
@@ -1172,6 +1199,19 @@ function createContainerNode(name) {
 
     row.append(nameCol, cpuMetric, memMetric, actionsCol, trigger);
 
+    row.addEventListener('pointerenter', () => {
+        const parentStack = row.closest('.stack-group')?.dataset?.stackKey;
+        if (parentStack && activeStackCharts.has(parentStack)) {
+            activeStackCharts.get(parentStack).setHighlight(name);
+        }
+    });
+    row.addEventListener('pointerleave', () => {
+        const parentStack = row.closest('.stack-group')?.dataset?.stackKey;
+        if (parentStack && activeStackCharts.has(parentStack)) {
+            activeStackCharts.get(parentStack).setHighlight(null);
+        }
+    });
+
     return {
         row,
         dot,
@@ -1199,7 +1239,8 @@ function patchStackNode(node, stack, isExpanded, maxCpu, maxMemBytes, cpus, host
 
     node.row.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
     node.dot.className = `state-dot ${state}`;
-    if (node.title.textContent !== stack.name) node.title.textContent = stack.name;
+    const stackTitle = capitalize(stack.name);
+    if (node.title.textContent !== stackTitle) node.title.textContent = stackTitle;
     const countText = `${stack.displayContainers.length} containers`;
     if (node.count.textContent !== countText) node.count.textContent = countText;
 
@@ -1218,6 +1259,79 @@ function patchStackNode(node, stack, isExpanded, maxCpu, maxMemBytes, cpus, host
     node.memBar.className = hostMemPct > 25 ? 'warning' : '';
 
     node.containersWrap.hidden = !isExpanded;
+
+    // Stack Usage button in actionsCol when expanded
+    let usageBtn = node.actionsCol.querySelector('.stack-btn-usage');
+    if (isExpanded) {
+        if (!usageBtn) {
+            usageBtn = document.createElement('button');
+            usageBtn.className = 'stack-btn-usage';
+            usageBtn.dataset.action = 'stack-usage';
+            usageBtn.dataset.value = stack.name;
+            usageBtn.innerHTML = '<i class="fa-solid fa-chart-area"></i> Usage';
+            node.actionsCol.appendChild(usageBtn);
+        }
+        usageBtn.setAttribute('aria-pressed', openStackUsages.has(stack.name) ? 'true' : 'false');
+    } else {
+        if (usageBtn) usageBtn.remove();
+        if (openStackUsages.has(stack.name)) {
+            openStackUsages.delete(stack.name);
+            activeStackCharts.get(stack.name)?.destroy();
+            activeStackCharts.delete(stack.name);
+            node.usagePanel.hidden = true;
+            node.usagePanel.innerHTML = '';
+        }
+    }
+}
+
+function toggleStackUsage(stackName) {
+    const node = renderedStacks.get(stackName);
+    if (!node) return;
+    if (openStackUsages.has(stackName)) {
+        openStackUsages.delete(stackName);
+        activeStackCharts.get(stackName)?.destroy();
+        activeStackCharts.delete(stackName);
+        node.usagePanel.hidden = true;
+        node.usagePanel.innerHTML = '';
+        const btn = node.actionsCol.querySelector('.stack-btn-usage');
+        if (btn) btn.setAttribute('aria-pressed', 'false');
+    } else {
+        openStackUsages.add(stackName);
+        node.usagePanel.hidden = false;
+        node.usagePanel.innerHTML = `
+            <section class="history-panel stack-history-panel" aria-label="${escapeHtml(stackName)} resource history">
+                <div class="chart-heading">
+                    <span>${escapeHtml(stackName)} stack activity <span class="chart-legend">CPU <span class="muted">/ RAM (stacked)</span></span></span>
+                    <div class="segmented chart-ranges" aria-label="History range">
+                        <button data-range="300" aria-pressed="true">5m</button>
+                        <button data-range="900" aria-pressed="false">15m</button>
+                        <button data-range="3600" aria-pressed="false">1h</button>
+                    </div>
+                </div>
+                <div class="chart-wrap">
+                    <canvas role="img" aria-label="${escapeHtml(stackName)} resource history"></canvas>
+                    <div class="history-tooltip" hidden></div>
+                </div>
+                <div class="chart-footer">
+                    <span class="stack-history-status">Collecting samples…</span>
+                    <span>Per-container stacked area</span>
+                </div>
+            </section>
+        `;
+        const canvas = node.usagePanel.querySelector('canvas');
+        const tooltip = node.usagePanel.querySelector('.history-tooltip');
+        const status = node.usagePanel.querySelector('.stack-history-status');
+        const chart = new HistoryChart(canvas, tooltip, status, {
+            type: 'stack',
+            name: stackName,
+            panel: node.usagePanel
+        });
+        activeStackCharts.set(stackName, chart);
+        chart.start();
+        const btn = node.actionsCol.querySelector('.stack-btn-usage');
+        if (btn) btn.setAttribute('aria-pressed', 'true');
+    }
+    updateOrderPausedPill();
 }
 
 function patchContainerNode(node, container, maxCpu, maxMemBytes, cpus, hostMemTotal) {
@@ -1228,7 +1342,7 @@ function patchContainerNode(node, container, maxCpu, maxMemBytes, cpus, hostMemT
     const cHostMemPct = (container.mem_used_bytes / hostMemTotal) * 100;
 
     node.dot.className = `state-dot ${state}`;
-    const displayName = container.display_name || container.name;
+    const displayName = capitalize(container.display_name || container.name);
     if (node.title.textContent !== displayName) node.title.textContent = displayName;
     const stateText = isStopped(container) ? 'stopped' : (container.health || container.state || '');
     if (node.stateLabel.textContent !== stateText) node.stateLabel.textContent = stateText;
@@ -1532,7 +1646,7 @@ function renderContainerRow(container, maxCpu, maxMemBytes) {
     return `<div class="container-row" role="button" tabindex="0" data-action="inspect" data-value="${escapeHtml(c.name)}">
         <div class="container-col-name">
             <span class="state-dot ${needsAttention(container) ? 'warning' : isRunning(container) ? '' : 'inactive'}"></span>
-            <strong class="container-title">${escapeHtml(c.display_name || c.name)}</strong>
+            <strong class="container-title">${escapeHtml(capitalize(c.display_name || c.name))}</strong>
             <span class="container-state-label">${escapeHtml(isStopped(container) ? 'stopped' : (c.health || c.state || ''))}</span>
         </div>
         ${rowMetric(`${c.cpu_perc.toFixed(1)}%`, cCpuBarWidth, cHostCpuPct, cHostCpuPct > 25)}
@@ -1542,11 +1656,38 @@ function renderContainerRow(container, maxCpu, maxMemBytes) {
     </div>`;
 }
 
-async function inspectContainer(name) {
+function switchDrawerTab(tabName) {
+    activeDrawerTab = tabName;
+    document.querySelectorAll('.drawer-tab-btn').forEach(btn => {
+        btn.setAttribute('aria-selected', btn.dataset.drawerTab === tabName ? 'true' : 'false');
+    });
+    const usagePane = document.getElementById('drawerTabUsage');
+    const detailsPane = document.getElementById('drawerTabDetails');
+    const logsPane = document.getElementById('drawerTabLogs');
+    if (usagePane) usagePane.hidden = (tabName !== 'usage');
+    if (detailsPane) detailsPane.hidden = (tabName !== 'details');
+    if (logsPane) logsPane.hidden = (tabName !== 'logs');
+
+    if (tabName === 'usage') {
+        containerChart?.start();
+        stopLogs();
+    } else if (tabName === 'logs') {
+        containerChart?.stop();
+        if (logState) refreshLogs();
+    } else {
+        containerChart?.stop();
+        stopLogs();
+    }
+}
+
+async function inspectContainer(name, initialTab = 'usage') {
+    activeDrawerContainerName = name;
+    activeDrawerTab = initialTab;
     const c = findContainer(name);
-    const displayName = c ? (c.display_name || c.name) : name;
+    const displayName = capitalize(c ? (c.display_name || c.name) : name);
     const title = displayName;
-    const subtitle = c ? `${c.stack} · ${isStopped(c) ? 'Stopped' : (c.health || c.state || 'Running')}` : 'Container details';
+    const stackName = capitalize(c ? c.stack : '');
+    const subtitle = c ? `${stackName} · ${isStopped(c) ? 'Stopped' : (c.health || c.state || 'Running')}` : 'Container details';
 
     const formattedImage = c ? formatImageName(c.image) : '—';
     const portsHtml = c ? renderPortChips(c.ports) : '<span class="muted text-xs">No ports published</span>';
@@ -1556,7 +1697,25 @@ async function inspectContainer(name) {
     const ramStr = c ? (c.mem_used_formatted || '0 B') : '—';
 
     const initialContent = `
-        <div class="space-y-3">
+        <div id="drawerTabUsage" class="space-y-4"${initialTab !== 'usage' ? ' hidden' : ''}>
+            <section class="history-panel container-history-panel" aria-label="Container resource history">
+                <div class="chart-heading">
+                    <span>Container activity <span class="chart-legend">CPU <span class="muted">/ RAM</span></span></span>
+                    <div class="segmented chart-ranges" aria-label="History range">
+                        <button data-range="300" aria-pressed="true">5m</button>
+                        <button data-range="900" aria-pressed="false">15m</button>
+                        <button data-range="3600" aria-pressed="false">1h</button>
+                    </div>
+                </div>
+                <div class="chart-wrap">
+                    <canvas id="containerHistory" role="img" aria-label="Container resource history"></canvas>
+                    <div id="containerHistoryTooltip" class="history-tooltip" hidden></div>
+                </div>
+                <div class="chart-footer">
+                    <span id="containerHistoryStatus">Collecting samples…</span>
+                    <span id="containerHistoryMeta">Auto-scaled CPU / Slim RAM</span>
+                </div>
+            </section>
             <div class="drawer-section">
                 <div class="flex items-center justify-between mb-3">
                     <span class="drawer-section-title"><i class="fa-solid fa-gauge-high text-indigo-400"></i> Status &amp; Performance</span>
@@ -1592,6 +1751,16 @@ async function inspectContainer(name) {
                     <button data-action="copy" data-value="${escapeHtml(formattedImage)}" class="text-xs px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700/60 shrink-0">Copy</button>
                 </div>
             </div>
+        </div>
+
+        <div id="drawerTabDetails" class="space-y-3"${initialTab !== 'details' ? ' hidden' : ''}>
+            <div class="drawer-section">
+                <div class="drawer-section-title"><i class="fa-solid fa-box text-purple-400"></i> Image</div>
+                <div class="flex items-center justify-between gap-2 p-2 bg-slate-950 rounded-lg border border-slate-800">
+                    <code class="text-xs font-mono text-purple-300 break-all select-all">${escapeHtml(formattedImage)}</code>
+                    <button data-action="copy" data-value="${escapeHtml(formattedImage)}" class="text-xs px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700/60 shrink-0">Copy</button>
+                </div>
+            </div>
 
             <div class="drawer-section">
                 <div class="drawer-section-title"><i class="fa-solid fa-network-wired text-cyan-400"></i> Published Ports</div>
@@ -1616,9 +1785,51 @@ async function inspectContainer(name) {
                 </div>
             </div>
         </div>
+
+        <div id="drawerTabLogs" class="space-y-3"${initialTab !== 'logs' ? ' hidden' : ''}>
+            <div class="flex flex-wrap gap-2 mb-3">
+                <input id="logSearch" type="search" placeholder="Search log lines" aria-label="Search log lines" class="bg-slate-950 border border-slate-700 rounded px-3 py-1 text-sm">
+                <button data-action="log-pause" id="logPause" class="text-xs px-3 py-1 rounded bg-slate-800">Pause</button>
+                <label class="text-xs flex items-center gap-1"><input id="logTimestamps" type="checkbox" checked> Timestamps</label>
+                <button data-action="copy-logs" class="text-xs px-3 py-1 rounded bg-slate-800">Copy</button>
+                <button data-action="log-download" class="text-xs px-3 py-1 rounded bg-slate-800">Download</button>
+                <span id="logStatus" class="text-xs text-slate-400" role="status">Loading…</span>
+            </div>
+            <pre id="logText" class="bg-slate-950 p-4 rounded-xl border border-slate-800 text-slate-300 font-mono text-xs whitespace-pre-wrap break-all max-h-[55vh] overflow-y-auto select-text"></pre>
+        </div>
     `;
 
-    openModal(title, subtitle, initialContent, 'fa-cube text-indigo-400', () => inspectContainer(name));
+    openModal(title, subtitle, initialContent, 'fa-cube text-indigo-400', () => inspectContainer(name, activeDrawerTab));
+
+    const tabsBar = document.getElementById('drawerTabs');
+    if (tabsBar) {
+        tabsBar.hidden = false;
+        tabsBar.querySelectorAll('.drawer-tab-btn').forEach(btn => {
+            btn.setAttribute('aria-selected', btn.dataset.drawerTab === initialTab ? 'true' : 'false');
+        });
+    }
+
+    const canvas = document.getElementById('containerHistory');
+    const tooltip = document.getElementById('containerHistoryTooltip');
+    const status = document.getElementById('containerHistoryStatus');
+    const containerPanel = document.getElementById('drawerTabUsage');
+    if (canvas && tooltip && status) {
+        containerChart = new HistoryChart(canvas, tooltip, status, {
+            type: 'container',
+            name,
+            panel: containerPanel
+        });
+    }
+
+    logState = { name, paused: false, text: '' };
+    document.getElementById('logSearch')?.addEventListener('input', renderLogs);
+    document.getElementById('logTimestamps')?.addEventListener('change', () => refreshLogs());
+
+    if (initialTab === 'usage') {
+        containerChart?.start();
+    } else if (initialTab === 'logs') {
+        refreshLogs();
+    }
 
     const generation = modalGeneration;
     try {
@@ -1678,20 +1889,7 @@ let logAbort = null;
 let logGeneration = 0;
 let logState = null;
 async function viewLogs(name) {
-    openModal(`Container Logs: ${name}`, 'Latest 100 lines · bounded to 1 MiB · may contain application secrets',
-        `<div class="flex flex-wrap gap-2 mb-3">
-            <input id="logSearch" type="search" placeholder="Search log lines" aria-label="Search log lines" class="bg-slate-950 border border-slate-700 rounded px-3 py-1 text-sm">
-            <button data-action="log-pause" id="logPause" class="text-xs px-3 py-1 rounded bg-slate-800">Pause</button>
-            <label class="text-xs flex items-center gap-1"><input id="logTimestamps" type="checkbox" checked> Timestamps</label>
-            <button data-action="copy-logs" class="text-xs px-3 py-1 rounded bg-slate-800">Copy</button>
-            <button data-action="log-download" class="text-xs px-3 py-1 rounded bg-slate-800">Download</button>
-            <span id="logStatus" class="text-xs text-slate-400" role="status">Loading…</span>
-        </div><pre id="logText" class="bg-slate-950 p-4 rounded-xl border border-slate-800 text-slate-300 font-mono text-xs whitespace-pre-wrap break-all max-h-[55vh] overflow-y-auto select-text"></pre>`,
-        'fa-terminal text-cyan-400', () => refreshLogs());
-    logState = {name, paused: false, text: ''};
-    document.getElementById('logSearch').addEventListener('input', renderLogs);
-    document.getElementById('logTimestamps').addEventListener('change', () => refreshLogs());
-    await refreshLogs();
+    return inspectContainer(name, 'logs');
 }
 function renderLogs() {
     if (!logState || !document.getElementById('logText')) return;
@@ -1740,8 +1938,12 @@ function downloadLogs() {
 }
 
 function openModal(title, subtitle, content, iconClass, onRefresh) {
+    containerChart?.destroy();
+    containerChart = null;
     stopLogs();
     modalGeneration++;
+    const tabs = document.getElementById('drawerTabs');
+    if (tabs) tabs.hidden = true;
     if (document.getElementById('modalOverlay').classList.contains('hidden')) modalPreviousFocus = document.activeElement;
     document.getElementById('modalTitle').textContent = title;
     document.getElementById('modalSubtitle').textContent = subtitle;
@@ -1753,7 +1955,11 @@ function openModal(title, subtitle, content, iconClass, onRefresh) {
 }
 
 function closeModal() {
+    containerChart?.destroy();
+    containerChart = null;
     stopLogs();
+    const tabs = document.getElementById('drawerTabs');
+    if (tabs) tabs.hidden = true;
     modalGeneration++;
     modalPreviousFocus?.focus();
     document.getElementById('modalOverlay').classList.add('hidden');
@@ -1836,7 +2042,16 @@ function updateSystemIndicator(data, failed = false) {
     warning.classList.toggle('hidden', !error && !stale);
 }
 const historyChart = new HostHistoryChart(document.getElementById('hostHistory'), document.getElementById('historyTooltip'), document.getElementById('historyStatus'));
-document.querySelectorAll('[data-range]').forEach(button => button.addEventListener('click', () => historyChart.setRange(Number(button.dataset.range))));
+document.querySelectorAll('.history-panel:not(.container-history-panel):not(.stack-history-panel) [data-range]').forEach(button => button.addEventListener('click', () => historyChart.setRange(Number(button.dataset.range))));
+
+const drawerTabsEl = document.getElementById('drawerTabs');
+if (drawerTabsEl) {
+    drawerTabsEl.addEventListener('click', event => {
+        const btn = event.target.closest('[data-drawer-tab]');
+        if (btn) switchDrawerTab(btn.dataset.drawerTab);
+    });
+}
+
 async function showDiagnostics() {
     openModal('System status', 'Docker connectivity, measurement availability and polling cost', '<div id="diagnosticsPanel">Loading…</div>', 'fa-circle-info', showDiagnostics);
     const generation = modalGeneration;
@@ -1867,6 +2082,7 @@ document.addEventListener('click', event => {
         expand: () => toggleExpandAll(!Object.keys(dashboardData()?.stacks || {}).every(key => expandedStacks.has(key))), stack: () => toggleStack(value),
         card: () => openTopCardModal(value), filter: () => setQuickFilter(value),
         inspect: () => inspectContainer(value), logs: () => viewLogs(value),
+        'stack-usage': () => toggleStackUsage(value),
         copy: () => copyText(value, button), 'copy-logs': () => copyText(document.getElementById('logText')?.textContent, button),
         organize: () => organizeStacks(value), 'stack-assign': () => assignStack(), 'stack-reset': () => assignStack(true),
         'stack-select': () => { document.querySelectorAll('.stack-choice:not([hidden]) input').forEach(input => { input.checked = true; }); updateStackSelection(); },

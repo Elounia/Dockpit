@@ -2,6 +2,11 @@
 
 ## Unreleased — 2026-11-01
 
+- Patch list rows in-place by stack name and container key to preserve hover, focus, scroll, and expanded state across live polls.
+- Decouple list ordering from refresh with a 10s evaluation interval, ~10% hysteresis margin to prevent reorder flicker, and an "Order paused · Re-sort" pill while user is engaged.
+- Add container drawer tabs: Usage (default), Details, and Logs. Usage displays the unified chart with auto-scaled CPU, slim RAM, and dotted container memory limit.
+- Add per-stack inline Usage panel displaying stacked area CPU and RAM breakdown per container, with row hover band highlighting.
+- Unify history graphs into a single `HistoryChart` component with short-history span behavior, background tab pausing, and tiered fixed-memory `array('f')` ring buffers.
 - Mount frontend assets read-only and serve HTML per request so edits appear on refresh without rebuilding.
 - Show used/total RAM and equivalent logical CPUs alongside percentages in history tooltips.
 

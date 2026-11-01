@@ -126,3 +126,79 @@ class SamplingTests(unittest.TestCase):
         self.assertIn('/dev/dri', diagnostics['measurements']['GPU']['hint'])
         self.assertEqual((diagnostics['hidden_containers'],diagnostics['total_containers']), (2,5))
         self.assertTrue(diagnostics['last_error_hint'])
+
+    def test_container_and_stack_history_recording_and_endpoints(self):
+        from dockpit.history import ContainerHistoryRecorder
+        recorder = ContainerHistoryRecorder()
+        now = time.time()
+        # Row with compose project + service survives recreate
+        rows1 = [
+            {'name': 'web_1', 'compose_project': 'proj', 'service': 'web', 'stack': 'proj', 'cpu_perc': 10.0, 'mem_used_bytes': 100 * 1024**2, 'mem_limit_bytes': 512 * 1024**2},
+            {'name': 'db_1', 'compose_project': 'proj', 'service': 'db', 'stack': 'proj', 'cpu_perc': 20.0, 'mem_used_bytes': 200 * 1024**2, 'mem_limit_bytes': 0},
+        ]
+        recorder.record_snapshot(rows1, now - 10)
+
+        # Container is recreated with new container name 'web_2'
+        rows2 = [
+            {'name': 'web_2', 'compose_project': 'proj', 'service': 'web', 'stack': 'proj', 'cpu_perc': 15.0, 'mem_used_bytes': 110 * 1024**2, 'mem_limit_bytes': 512 * 1024**2},
+            {'name': 'db_1', 'compose_project': 'proj', 'service': 'db', 'stack': 'proj', 'cpu_perc': 25.0, 'mem_used_bytes': 210 * 1024**2, 'mem_limit_bytes': 0},
+        ]
+        recorder.record_snapshot(rows2, now)
+
+        # Key 'proj/web' has 2 samples, history survived recreate
+        hist = recorder.get_container_history('web_2', now)
+        self.assertIsNotNone(hist)
+        self.assertEqual(hist['key'], 'proj/web')
+        self.assertEqual(len(hist['points']), 2)
+        self.assertEqual(hist['mem_limit_bytes'], 512 * 1024**2)
+
+        # Stack query sums series at read time
+        stack_hist = recorder.get_stack_history('proj', now)
+        self.assertIsNotNone(stack_hist)
+        self.assertEqual(set(stack_hist['containers']), {'web_2', 'db_1'})
+        self.assertTrue(len(stack_hist['points']) >= 1)
+        latest_pt = stack_hist['points'][-1]
+        self.assertAlmostEqual(latest_pt['total_cpu'], 40.0)
+        self.assertEqual(latest_pt['total_memory'], 320 * 1024**2)
+
+        # Dropping series inactive for >1h
+        old_time = now + 3601
+        recorder.record_snapshot([{'name': 'new_1', 'compose_project': 'proj', 'service': 'new', 'stack': 'proj', 'cpu_perc': 5.0, 'mem_used_bytes': 50 * 1024**2}], old_time)
+        self.assertNotIn('proj/web', recorder.series)
+        self.assertNotIn('proj/db', recorder.series)
+        self.assertIn('proj/new', recorder.series)
+
+        # HTTP API endpoints
+        server = app.ThreadingHTTPServer(('127.0.0.1', 0), app.DockerCockpitHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f'http://127.0.0.1:{server.server_port}'
+        try:
+            with patch.object(app, 'container_history', recorder), patch.object(app, 'cached_data', {'system': {'cpus': 4, 'mem_total_bytes': 1024**3}}):
+                # Container endpoint
+                with urlopen(f'{url}/api/history/container?name=new_1') as res:
+                    cdata = json.load(res)
+                    self.assertEqual(cdata['name'], 'new_1')
+                    self.assertEqual(len(cdata['points']), 1)
+                    self.assertEqual(cdata['capacity']['cpu_threads'], 4)
+
+                # Stack endpoint
+                with urlopen(f'{url}/api/history/stack?name=proj') as res:
+                    sdata = json.load(res)
+                    self.assertEqual(sdata['stack'], 'proj')
+                    self.assertIn('new_1', sdata['containers'])
+
+                # 404 for unknown container/stack
+                with self.assertRaises(HTTPError) as err:
+                    urlopen(f'{url}/api/history/container?name=nonexistent')
+                self.assertEqual(err.exception.code, 404)
+                err.exception.close()
+
+                with self.assertRaises(HTTPError) as err:
+                    urlopen(f'{url}/api/history/stack?name=nonexistent')
+                self.assertEqual(err.exception.code, 404)
+                err.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
