@@ -1,6 +1,6 @@
 /* Unified history chart component: host, per-container and per-stack usage graphs.
  * Takes a series source, maintains short-history behavior (grows from left),
- * and stops fetching when closed or in a hidden tab.
+ * features smooth flowing animated sample insertion, and stops fetching when closed or hidden.
  */
 
 function formatBytes(bytes) {
@@ -43,6 +43,14 @@ class HistoryChart {
         this.abort = null;
         this.hover = null;
         this.highlighted = null;
+
+        // Smooth flowing animation state
+        this.currentTime = null;
+        this.prevTime = null;
+        this.targetTime = null;
+        this.prevPoint = null;
+        this.targetPoint = null;
+        this.cpuCeiling = 10;
 
         tooltip.innerHTML = '<time class="history-time"></time><div class="history-tooltip-row"><span class="history-cpu-label">CPU</span><strong class="history-cpu-value"></strong><span class="history-cpu-percent"></span></div><div class="history-tooltip-row"><span>RAM</span><strong class="history-ram-value"></strong><span class="history-ram-percent"></span></div><div class="history-breakdown"></div>';
         this.tooltipFields = Object.fromEntries(['time','cpu-value','cpu-percent','ram-value','ram-percent'].map(key => [key, tooltip.querySelector(`.history-${key}`)]));
@@ -92,10 +100,17 @@ class HistoryChart {
 
     setRange(seconds) {
         this.range = seconds;
-        const selector = this.options.panel ? this.options.panel.querySelectorAll('[data-range]') : document.querySelectorAll('[data-range]');
+        this.prevTime = null;
+        this.targetTime = null;
+        this.prevPoint = null;
+        this.targetPoint = null;
+        if (this.points.length) {
+            this.currentTime = this.points[this.points.length - 1].timestamp;
+        }
+        const selector = this.options.panel ? this.options.panel.querySelectorAll('[data-range]') : document.querySelectorAll('.history-panel:not(.container-history-panel):not(.stack-history-panel) [data-range]');
         selector.forEach(el => el.setAttribute('aria-pressed', Number(el.dataset.range) === seconds));
         this.updateStatus();
-        this.draw();
+        this.draw(1);
     }
 
     updateStatus() {
@@ -107,8 +122,8 @@ class HistoryChart {
             return;
         }
         const earliest = this.points[0].timestamp;
-        const latest = Math.max(Date.now() / 1000, this.points[this.points.length - 1].timestamp);
-        const dataSpan = latest - earliest;
+        const latest = (this.currentTime != null) ? this.currentTime : this.points[this.points.length - 1].timestamp;
+        const dataSpan = Math.max(0, latest - earliest);
         if (dataSpan < this.range) {
             const mins = Math.floor(dataSpan / 60);
             const secs = Math.round(dataSpan % 60);
@@ -130,10 +145,13 @@ class HistoryChart {
         if (this.timer) clearInterval(this.timer);
         this.timer = null;
         cancelAnimationFrame(this.frame);
+        this.frame = 0;
         this.abort?.abort();
         this.tooltip.hidden = true;
         this.hover = null;
         this.highlighted = null;
+        this.prevPoint = null;
+        this.targetPoint = null;
     }
 
     destroy() {
@@ -209,12 +227,28 @@ class HistoryChart {
 
             const arrived = data.points && data.points.length > 0;
             if (arrived) {
+                const lastExisting = this.points.length ? this.points[this.points.length - 1] : null;
                 this.points.push(...data.points);
                 this.cursor = data.cursor;
+                this.compact();
+                this.updateStatus();
+
+                const newLast = this.points[this.points.length - 1];
+                if (lastExisting && newLast && newLast.timestamp > lastExisting.timestamp) {
+                    this.prevTime = this.currentTime || lastExisting.timestamp;
+                    this.targetTime = newLast.timestamp;
+                    this.prevPoint = lastExisting;
+                    this.targetPoint = newLast;
+                    this.animate();
+                } else {
+                    this.currentTime = newLast ? newLast.timestamp : Date.now() / 1000;
+                    this.prevTime = null;
+                    this.targetTime = null;
+                    this.prevPoint = null;
+                    this.targetPoint = null;
+                    this.draw(1);
+                }
             }
-            this.compact();
-            this.updateStatus();
-            if (arrived) this.animate();
         } catch (error) {
             if (error.name !== 'AbortError' && this.status) this.status.textContent = 'History unavailable';
         } finally {
@@ -225,16 +259,31 @@ class HistoryChart {
     animate() {
         cancelAnimationFrame(this.frame);
         if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
-            this.draw();
+            this.currentTime = this.targetTime;
+            this.prevPoint = null;
+            this.targetPoint = null;
+            this.draw(1);
             return;
         }
         const start = performance.now();
+        const duration = 300;
         const tick = time => {
             if (document.hidden) return;
-            const progress = Math.min(1, (time - start) / 300);
-            this.draw(1 - Math.pow(1 - progress, 3));
-            if (progress < 1) this.frame = requestAnimationFrame(tick);
-            else this.frame = 0;
+            const progress = Math.min(1, (time - start) / duration);
+            const ease = 1 - Math.pow(1 - progress, 3);
+            if (this.prevTime != null && this.targetTime != null) {
+                this.currentTime = this.prevTime + (this.targetTime - this.prevTime) * ease;
+            }
+            this.draw(ease);
+            if (progress < 1) {
+                this.frame = requestAnimationFrame(tick);
+            } else {
+                this.frame = 0;
+                this.currentTime = this.targetTime;
+                this.prevPoint = null;
+                this.targetPoint = null;
+                this.draw(1);
+            }
         };
         this.frame = requestAnimationFrame(tick);
     }
@@ -345,20 +394,73 @@ class HistoryChart {
             end = now;
         } else {
             const earliest = this.points[0].timestamp;
-            const latest = Math.max(now, this.points[this.points.length - 1].timestamp);
-            const dataSpan = latest - earliest;
-            windowDuration = Math.min(this.range, Math.max(60, dataSpan));
+            const latest = (this.currentTime != null) ? this.currentTime : this.points[this.points.length - 1].timestamp;
+            const dataSpan = Math.max(0, latest - earliest);
             if (dataSpan >= this.range) {
                 start = latest - this.range;
                 end = latest;
                 windowDuration = this.range;
             } else {
+                windowDuration = Math.min(this.range, Math.max(60, dataSpan));
                 start = earliest;
                 end = earliest + windowDuration;
             }
         }
 
-        const visible = this.points.filter(p => p.timestamp >= start && p.timestamp <= end);
+        // Build continuous visible points: smoothly interpolate the trailing active point
+        let visible;
+        if (this.prevPoint && this.targetPoint && progress < 1) {
+            const boundaryTime = this.targetPoint.timestamp;
+            visible = this.points.filter(p => p.timestamp >= start && p.timestamp < boundaryTime);
+            const tCurr = (this.currentTime != null) ? this.currentTime : (this.prevPoint.timestamp + (boundaryTime - this.prevPoint.timestamp) * progress);
+
+            if (this.options.type === 'stack') {
+                const prevBy = this.prevPoint.by_container || {};
+                const targetBy = this.targetPoint.by_container || {};
+                const allKeys = [...new Set([...Object.keys(prevBy), ...Object.keys(targetBy)])];
+                const byContainer = {};
+                for (const k of allKeys) {
+                    const pC = prevBy[k] || { cpu: 0, memory: 0 };
+                    const tC = targetBy[k] || { cpu: 0, memory: 0 };
+                    byContainer[k] = {
+                        cpu: (pC.cpu || 0) + ((tC.cpu || 0) - (pC.cpu || 0)) * progress,
+                        memory: (pC.memory || 0) + ((tC.memory || 0) - (pC.memory || 0)) * progress
+                    };
+                }
+                const prevCpu = this.prevPoint.total_cpu ?? 0;
+                const targetCpu = this.targetPoint.total_cpu ?? 0;
+                const prevMem = this.prevPoint.total_memory ?? 0;
+                const targetMem = this.targetPoint.total_memory ?? 0;
+                visible.push({
+                    timestamp: tCurr,
+                    total_cpu: prevCpu + (targetCpu - prevCpu) * progress,
+                    total_memory: prevMem + (targetMem - prevMem) * progress,
+                    by_container: byContainer
+                });
+            } else if (this.options.type === 'host') {
+                const prevCpu = this.prevPoint.host_cpu;
+                const targetCpu = this.targetPoint.host_cpu;
+                const prevMem = this.prevPoint.host_memory;
+                const targetMem = this.targetPoint.host_memory;
+                visible.push({
+                    timestamp: tCurr,
+                    host_cpu: Number.isFinite(prevCpu) && Number.isFinite(targetCpu) ? prevCpu + (targetCpu - prevCpu) * progress : (targetCpu ?? prevCpu),
+                    host_memory: Number.isFinite(prevMem) && Number.isFinite(targetMem) ? prevMem + (targetMem - prevMem) * progress : (targetMem ?? prevMem)
+                });
+            } else {
+                const prevCpu = this.prevPoint.cpu;
+                const targetCpu = this.targetPoint.cpu;
+                const prevMem = this.prevPoint.memory;
+                const targetMem = this.targetPoint.memory;
+                visible.push({
+                    timestamp: tCurr,
+                    cpu: Number.isFinite(prevCpu) && Number.isFinite(targetCpu) ? prevCpu + (targetCpu - prevCpu) * progress : (targetCpu ?? prevCpu),
+                    memory: Number.isFinite(prevMem) && Number.isFinite(targetMem) ? prevMem + (targetMem - prevMem) * progress : (targetMem ?? prevMem)
+                });
+            }
+        } else {
+            visible = this.points.filter(p => p.timestamp >= start && p.timestamp <= end);
+        }
 
         // Layout proportions: CPU row is ~70%, RAM row is a slim strip
         const cpuTop = 10;
@@ -380,12 +482,20 @@ class HistoryChart {
                 const total = p.total_cpu ?? 0;
                 if (total > maxCpu) maxCpu = total;
             }
-            let cpuCeiling = 10;
-            if (maxCpu > 100) cpuCeiling = Math.ceil(maxCpu / 50) * 50;
-            else if (maxCpu > 50) cpuCeiling = 100;
-            else if (maxCpu > 25) cpuCeiling = 50;
-            else if (maxCpu > 10) cpuCeiling = 25;
-            else cpuCeiling = 10;
+
+            let rawCeiling = 10;
+            if (maxCpu > 100) rawCeiling = Math.ceil(maxCpu / 50) * 50;
+            else if (maxCpu > 50) rawCeiling = 100;
+            else if (maxCpu > 25) rawCeiling = 50;
+            else if (maxCpu > 10) rawCeiling = 25;
+            else rawCeiling = 10;
+
+            if (!this.cpuCeiling || rawCeiling > this.cpuCeiling) {
+                this.cpuCeiling = rawCeiling;
+            } else if (rawCeiling < this.cpuCeiling && maxCpu < this.cpuCeiling * 0.75) {
+                this.cpuCeiling = rawCeiling;
+            }
+            const cpuCeiling = this.cpuCeiling;
 
             // CPU Grid lines
             context.strokeStyle = 'rgba(255,255,255,.05)';
@@ -497,17 +607,24 @@ class HistoryChart {
                 return sum / count;
             });
 
-            // CPU Auto-scaling ceiling
+            // CPU Auto-scaling ceiling with hysteresis
             let maxCpu = 0;
             for (const val of smoothedCpu) {
                 if (val != null && val > maxCpu) maxCpu = val;
             }
-            let cpuCeiling = 10;
-            if (maxCpu > 100) cpuCeiling = Math.ceil(maxCpu / 50) * 50;
-            else if (maxCpu > 50) cpuCeiling = 100;
-            else if (maxCpu > 25) cpuCeiling = 50;
-            else if (maxCpu > 10) cpuCeiling = 25;
-            else cpuCeiling = 10;
+            let rawCeiling = 10;
+            if (maxCpu > 100) rawCeiling = Math.ceil(maxCpu / 50) * 50;
+            else if (maxCpu > 50) rawCeiling = 100;
+            else if (maxCpu > 25) rawCeiling = 50;
+            else if (maxCpu > 10) rawCeiling = 25;
+            else rawCeiling = 10;
+
+            if (!this.cpuCeiling || rawCeiling > this.cpuCeiling) {
+                this.cpuCeiling = rawCeiling;
+            } else if (rawCeiling < this.cpuCeiling && maxCpu < this.cpuCeiling * 0.75) {
+                this.cpuCeiling = rawCeiling;
+            }
+            const cpuCeiling = this.cpuCeiling;
 
             // CPU grid lines & ceiling label
             context.strokeStyle = 'rgba(255,255,255,.05)';
@@ -556,12 +673,8 @@ class HistoryChart {
                 const gap = previousCpu && p.timestamp - previousCpu.timestamp > (p.timestamp <= end - 300 ? 25 : 3);
                 if (gap || val == null) flushCpu();
                 if (val != null) {
-                    let displayVal = val;
-                    if (i === visible.length - 1 && previousCpu && previousCpu.val != null && !gap) {
-                        displayVal = previousCpu.val + (displayVal - previousCpu.val) * progress;
-                    }
                     const x = left + ((p.timestamp - start) / windowDuration) * (right - left);
-                    const y = cpuBottom - (Math.max(0, Math.min(cpuCeiling, displayVal)) / cpuCeiling) * (cpuBottom - cpuTop);
+                    const y = cpuBottom - (Math.max(0, Math.min(cpuCeiling, val)) / cpuCeiling) * (cpuBottom - cpuTop);
                     cpuSegment.push({ x, y });
                 }
                 previousCpu = { timestamp: p.timestamp, val };
@@ -629,12 +742,8 @@ class HistoryChart {
                 const gap = previousRam && p.timestamp - previousRam.timestamp > (p.timestamp <= end - 300 ? 25 : 3);
                 if (gap || !Number.isFinite(val)) flushRam();
                 if (Number.isFinite(val)) {
-                    let displayVal = val;
-                    if (i === visible.length - 1 && previousRam && Number.isFinite(previousRam.val) && !gap) {
-                        displayVal = previousRam.val + (displayVal - previousRam.val) * progress;
-                    }
                     const x = left + ((p.timestamp - start) / windowDuration) * (right - left);
-                    const y = ramBottom - (Math.max(0, Math.min(100, displayVal)) / 100) * (ramBottom - ramTop);
+                    const y = ramBottom - (Math.max(0, Math.min(100, val)) / 100) * (ramBottom - ramTop);
                     ramSegment.push({ x, y });
                 }
                 previousRam = { timestamp: p.timestamp, val };
@@ -660,13 +769,7 @@ class HistoryChart {
             const ptCpu = isHost ? point.host_cpu : isStack ? point.total_cpu : (point.cpu ?? point.host_cpu);
             const ptRam = isHost ? point.host_memory : isStack ? (point.total_memory / hostMemTotal * 100) : (point.memory ? point.memory / hostMemTotal * 100 : point.host_memory);
 
-            // CPU auto-scaling ceiling for marker placement
-            let ceiling = 10;
-            if (ptCpu > 100) ceiling = Math.ceil(ptCpu / 50) * 50;
-            else if (ptCpu > 50) ceiling = 100;
-            else if (ptCpu > 25) ceiling = 50;
-            else if (ptCpu > 10) ceiling = 25;
-
+            const ceiling = this.cpuCeiling || 10;
             if (Number.isFinite(ptCpu)) {
                 const cpuY = cpuBottom - (Math.max(0, Math.min(ceiling, ptCpu)) / ceiling) * (cpuBottom - cpuTop);
                 context.fillStyle = '#818cf8';
