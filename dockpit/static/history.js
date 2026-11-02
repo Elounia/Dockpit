@@ -35,7 +35,7 @@ class HistoryChart {
         this.points = [];
         this.cursor = 0;
         this.capacity = {};
-        this.containers = [];
+        this.containers = options.containers ? [...options.containers] : [];
         this.range = options.range || 300;
         this.pending = false;
         this.frame = 0;
@@ -215,12 +215,27 @@ class HistoryChart {
             if (this.options.type === 'container') {
                 url = `/api/history/container?name=${encodeURIComponent(this.options.name)}&range=${this.range}&since=${this.cursor}`;
             } else if (this.options.type === 'stack') {
+                const queryName = this.options.rawName || this.options.name;
                 const containersParam = this.options.containers && this.options.containers.length ? `&containers=${encodeURIComponent(this.options.containers.join(','))}` : '';
-                url = `/api/history/stack?name=${encodeURIComponent(this.options.name)}&range=${this.range}&since=${this.cursor}${containersParam}`;
+                url = `/api/history/stack?name=${encodeURIComponent(queryName)}&range=${this.range}&since=${this.cursor}${containersParam}`;
             } else {
                 url = `/api/history?since=${this.cursor}`;
             }
-            const response = await fetch(url, { signal: abort.signal });
+            let response = await fetch(url, { signal: abort.signal });
+            if (!response.ok && this.options.type === 'stack') {
+                // If queryName failed, try alternative casing (e.g. lowercase vs original)
+                const queryName = this.options.rawName || this.options.name;
+                const fallbackName = queryName !== this.options.name ? this.options.name : this.options.name.toLowerCase();
+                if (fallbackName && fallbackName !== queryName) {
+                    const containersParam = this.options.containers && this.options.containers.length ? `&containers=${encodeURIComponent(this.options.containers.join(','))}` : '';
+                    const fallbackUrl = `/api/history/stack?name=${encodeURIComponent(fallbackName)}&range=${this.range}&since=${this.cursor}${containersParam}`;
+                    const fallbackRes = await fetch(fallbackUrl, { signal: abort.signal });
+                    if (fallbackRes.ok) {
+                        response = fallbackRes;
+                        this.options.rawName = fallbackName;
+                    }
+                }
+            }
             if (!response.ok) throw new Error('History unavailable');
             const data = await response.json();
             if (document.hidden || abort.signal.aborted) return;

@@ -886,7 +886,7 @@ function dashboardData() {
                 display_name: displayName,
                 stack_source: stackAssignments.has(original.name) ? 'manual' : original.stack_source
             };
-            if (!stacks.has(name)) stacks.set(name, {name, containers: [], total_cpu: 0, total_mem_bytes: 0, total_pids: 0, healthy_count: 0, total_containers: 0});
+            if (!stacks.has(name)) stacks.set(name, {name, rawName: source.name || original.stack || rawStack, containers: [], total_cpu: 0, total_mem_bytes: 0, total_pids: 0, healthy_count: 0, total_containers: 0});
             const stack = stacks.get(name);
             stack.containers.push(c);
             stack.total_cpu += c.cpu_perc || 0;
@@ -1328,9 +1328,11 @@ function toggleStackUsage(stackName) {
         const view = dashboardData();
         const stackObj = view?.stacks?.[stackName];
         const containerNames = stackObj?.containers?.map(c => c.name) || [];
+        const rawStackName = stackObj?.rawName || stackName;
         const chart = new HistoryChart(canvas, tooltip, status, {
             type: 'stack',
             name: stackName,
+            rawName: rawStackName,
             containers: containerNames,
             panel: node.usagePanel
         });
