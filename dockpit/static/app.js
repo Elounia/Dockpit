@@ -1272,6 +1272,10 @@ function patchStackNode(node, stack, isExpanded, maxCpu, maxMemBytes, cpus, host
             node.actionsCol.appendChild(usageBtn);
         }
         usageBtn.setAttribute('aria-pressed', openStackUsages.has(stack.name) ? 'true' : 'false');
+        const activeChart = activeStackCharts.get(stack.name);
+        if (activeChart) {
+            activeChart.options.containers = stack.displayContainers.map(c => c.name);
+        }
     } else {
         if (usageBtn) usageBtn.remove();
         if (openStackUsages.has(stack.name)) {
@@ -1321,9 +1325,13 @@ function toggleStackUsage(stackName) {
         const canvas = node.usagePanel.querySelector('canvas');
         const tooltip = node.usagePanel.querySelector('.history-tooltip');
         const status = node.usagePanel.querySelector('.stack-history-status');
+        const view = dashboardData();
+        const stackObj = view?.stacks?.[stackName];
+        const containerNames = stackObj?.containers?.map(c => c.name) || [];
         const chart = new HistoryChart(canvas, tooltip, status, {
             type: 'stack',
             name: stackName,
+            containers: containerNames,
             panel: node.usagePanel
         });
         activeStackCharts.set(stackName, chart);
@@ -1681,9 +1689,10 @@ function switchDrawerTab(tabName) {
 }
 
 async function inspectContainer(name, initialTab = 'usage') {
-    activeDrawerContainerName = name;
-    activeDrawerTab = initialTab;
     const c = findContainer(name);
+    const rawName = c ? c.name : name;
+    activeDrawerContainerName = rawName;
+    activeDrawerTab = initialTab;
     const displayName = capitalize(c ? (c.display_name || c.name) : name);
     const title = displayName;
     const stackName = capitalize(c ? c.stack : '');
@@ -1816,12 +1825,12 @@ async function inspectContainer(name, initialTab = 'usage') {
     if (canvas && tooltip && status) {
         containerChart = new HistoryChart(canvas, tooltip, status, {
             type: 'container',
-            name,
+            name: rawName,
             panel: containerPanel
         });
     }
 
-    logState = { name, paused: false, text: '' };
+    logState = { name: rawName, paused: false, text: '' };
     document.getElementById('logSearch')?.addEventListener('input', renderLogs);
     document.getElementById('logTimestamps')?.addEventListener('change', () => refreshLogs());
 

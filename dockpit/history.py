@@ -91,11 +91,14 @@ class ContainerSeries:
     RECENT_CAP = 300
     COARSE_CAP = 180
 
-    def __init__(self, key, name, stack, service="", mem_limit_bytes=0, base_time=0.0):
+    def __init__(self, key, name, stack, service="", compose_project="", container_id="", full_id="", mem_limit_bytes=0, base_time=0.0):
         self.key = key
         self.name = name
         self.stack = stack
         self.service = service
+        self.compose_project = compose_project
+        self.container_id = container_id
+        self.full_id = full_id
         self.mem_limit_bytes = int(mem_limit_bytes or 0)
         self.base_time = base_time or time.time()
         self.last_seen = 0.0
@@ -202,23 +205,40 @@ class ContainerHistoryRecorder:
             name = row.get("name")
             if not name:
                 continue
-            project = row.get("compose_project")
-            service = row.get("service")
-            key = f"{project}/{service}" if project and service else f"standalone/{name}"
+            name_clean = name.lstrip("/")
+            project = (row.get("compose_project") or "").strip()
+            service = (row.get("service") or "").strip()
+            key = f"{project}/{service}" if project and service else f"standalone/{name_clean}"
 
-            self.name_to_key[name] = key
+            cid = row.get("id") or ""
+            fid = row.get("full_id") or ""
+            disp = row.get("display_name") or ""
+
+            for alias in (name, name_clean, name.lower(), name_clean.lower(), cid, cid.lower(), fid, fid.lower(), disp, disp.lower()):
+                if alias:
+                    self.name_to_key[alias] = key
+
             if key not in self.series:
                 self.series[key] = ContainerSeries(
                     key=key,
-                    name=name,
+                    name=name_clean,
                     stack=row.get("stack", "Standalone"),
-                    service=service or name,
+                    service=service or name_clean,
+                    compose_project=project,
+                    container_id=cid,
+                    full_id=fid,
                     mem_limit_bytes=row.get("mem_limit_bytes", 0),
                     base_time=self.base_time
                 )
             series = self.series[key]
-            series.name = name
+            series.name = name_clean
             series.stack = row.get("stack", "Standalone")
+            series.service = service or name_clean
+            series.compose_project = project
+            if cid:
+                series.container_id = cid
+            if fid:
+                series.full_id = fid
             series.append(
                 timestamp=timestamp,
                 cpu=row.get("cpu_perc"),
@@ -232,11 +252,23 @@ class ContainerHistoryRecorder:
         self.name_to_key = {n: k for n, k in self.name_to_key.items() if k in self.series}
 
     def get_container_history(self, name_or_key, now, range_seconds=3600, since=0.0):
-        key = self.name_to_key.get(name_or_key, name_or_key)
+        clean = (name_or_key or "").strip().lstrip("/")
+        clean_lower = clean.lower()
+        key = (
+            self.name_to_key.get(name_or_key) or
+            self.name_to_key.get(clean) or
+            self.name_to_key.get(clean_lower) or
+            self.name_to_key.get(name_or_key.lower() if name_or_key else "") or
+            name_or_key
+        )
         series = self.series.get(key)
         if not series:
             for s in self.series.values():
-                if s.name == name_or_key:
+                if (s.name.lower() == clean_lower or
+                    s.key.lower() == clean_lower or
+                    (s.service and s.service.lower() == clean_lower) or
+                    (s.container_id and s.container_id.lower() == clean_lower) or
+                    (s.full_id and s.full_id.lower().startswith(clean_lower))):
                     series = s
                     break
         if not series:
@@ -253,8 +285,28 @@ class ContainerHistoryRecorder:
             "reset": bool(points and since > points[-1]["timestamp"]),
         }
 
-    def get_stack_history(self, stack_name, now, range_seconds=3600, since=0.0):
-        matching = [s for s in self.series.values() if s.stack == stack_name]
+    def get_stack_history(self, stack_name, now, range_seconds=3600, since=0.0, container_names=None):
+        matching = []
+        if container_names:
+            c_set = {c.strip().lstrip("/").lower() for c in container_names if c and c.strip()}
+            matching = [
+                s for s in self.series.values()
+                if s.name.strip().lstrip("/").lower() in c_set or
+                   (s.container_id and s.container_id.lower() in c_set) or
+                   (s.service and s.service.lower() in c_set)
+            ]
+
+        if not matching:
+            norm_name = (stack_name or "").strip().lower()
+            stripped_norm = norm_name.removeprefix("image: ").strip()
+            matching = [
+                s for s in self.series.values()
+                if (s.stack or "").strip().lower() == norm_name or
+                   (s.compose_project or "").strip().lower() == norm_name or
+                   (s.stack or "").strip().lower() == stripped_norm or
+                   (s.compose_project or "").strip().lower() == stripped_norm
+            ]
+
         if not matching:
             return None
 

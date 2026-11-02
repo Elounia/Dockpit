@@ -2,6 +2,9 @@
 
 ## Unreleased — 2026-11-01
 
+- Fix container and stack history lookups: support case-insensitive matching (for lowercase Compose projects and capitalized stack titles), leading slashes, container IDs, and custom browser-assigned stack groupings.
+- Fall back to cached daemon state to return empty sample points rather than 404 while history accumulates, preventing "History unavailable" errors.
+- Trigger immediate full-range reload when toggling history ranges (5m/15m/1h) in container and stack charts.
 - Patch list rows in-place by stack name and container key to preserve hover, focus, scroll, and expanded state across live polls.
 - Decouple list ordering from refresh with a 10s evaluation interval, ~10% hysteresis margin to prevent reorder flicker, and an "Order paused · Re-sort" pill while user is engaged.
 - Add container drawer tabs: Usage (default), Details, and Logs. Usage displays the unified chart with auto-scaled CPU, slim RAM, and dotted container memory limit.

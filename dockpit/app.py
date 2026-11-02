@@ -1265,6 +1265,31 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                 with cache_lock:
                     host_mem_total = sampled_host.get("mem_total_bytes") or data.get("system", {}).get("mem_total_bytes") or 0
                     res = container_history.get_container_history(name, time.time(), range_sec, since)
+                    if res is None:
+                        target = (name or "").strip().lstrip("/").lower()
+                        known_c = None
+                        for stack in data.get("stacks", {}).values():
+                            for c in stack.get("containers", []):
+                                c_name = (c.get("name") or "").strip().lstrip("/").lower()
+                                c_id = (c.get("id") or "").strip().lower()
+                                c_fid = (c.get("full_id") or "").strip().lower()
+                                c_disp = (c.get("display_name") or "").strip().lower()
+                                if target in (c_name, c_id, c_fid, c_disp) or (c_fid and c_fid.startswith(target)):
+                                    known_c = c
+                                    break
+                            if known_c:
+                                break
+                        if known_c:
+                            res = {
+                                "key": known_c.get("name"),
+                                "name": known_c.get("name"),
+                                "stack": known_c.get("stack", "Standalone"),
+                                "mem_limit_bytes": known_c.get("mem_limit_bytes", 0),
+                                "retention_seconds": 3600,
+                                "points": [],
+                                "cursor": since,
+                                "reset": False,
+                            }
                 if res is None:
                     self.send_json({"error": "Container not found", "points": [], "cursor": 0}, 404)
                 else:
@@ -1277,6 +1302,7 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                     self.send_json(res)
             elif path == "/api/history/stack" or (path == "/api/history" and "stack" in params):
                 name = params.get("name", [params.get("stack", [""])[0]])[0]
+                container_names = [c.strip() for c in params.get("containers", [""])[0].split(",") if c.strip()]
                 try:
                     since = float(params.get("since", ["0"])[0])
                     range_sec = int(params.get("range", ["3600"])[0])
@@ -1287,7 +1313,30 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                     return
                 with cache_lock:
                     host_mem_total = sampled_host.get("mem_total_bytes") or data.get("system", {}).get("mem_total_bytes") or 0
-                    res = container_history.get_stack_history(name, time.time(), range_sec, since)
+                    res = container_history.get_stack_history(name, time.time(), range_sec, since, container_names=container_names)
+                    if res is None:
+                        target_name = (name or "").strip().lower()
+                        target_stripped = target_name.removeprefix("image: ").strip()
+                        known_stack = None
+                        for s_name, s_data in data.get("stacks", {}).items():
+                            sn = s_name.strip().lower()
+                            if sn == target_name or sn == target_stripped:
+                                known_stack = s_data
+                                break
+                        if not known_stack and container_names:
+                            known_c = [c.get("name") for stack in data.get("stacks", {}).values() for c in stack.get("containers", []) if c.get("name") in container_names]
+                            if known_c:
+                                known_stack = {"name": name, "containers": [{"name": cn} for cn in known_c]}
+                        if known_stack is not None:
+                            c_names = [c.get("name") for c in known_stack.get("containers", []) if c.get("name")]
+                            res = {
+                                "stack": name,
+                                "containers": c_names,
+                                "retention_seconds": 3600,
+                                "points": [],
+                                "cursor": since,
+                                "reset": False,
+                            }
                 if res is None:
                     self.send_json({"error": "Stack not found", "points": [], "cursor": 0}, 404)
                 else:

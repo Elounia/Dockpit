@@ -100,6 +100,7 @@ class HistoryChart {
 
     setRange(seconds) {
         this.range = seconds;
+        this.cursor = 0;
         this.prevTime = null;
         this.targetTime = null;
         this.prevPoint = null;
@@ -111,6 +112,7 @@ class HistoryChart {
         selector.forEach(el => el.setAttribute('aria-pressed', Number(el.dataset.range) === seconds));
         this.updateStatus();
         this.draw(1);
+        this.fetch();
     }
 
     updateStatus() {
@@ -213,7 +215,8 @@ class HistoryChart {
             if (this.options.type === 'container') {
                 url = `/api/history/container?name=${encodeURIComponent(this.options.name)}&range=${this.range}&since=${this.cursor}`;
             } else if (this.options.type === 'stack') {
-                url = `/api/history/stack?name=${encodeURIComponent(this.options.name)}&range=${this.range}&since=${this.cursor}`;
+                const containersParam = this.options.containers && this.options.containers.length ? `&containers=${encodeURIComponent(this.options.containers.join(','))}` : '';
+                url = `/api/history/stack?name=${encodeURIComponent(this.options.name)}&range=${this.range}&since=${this.cursor}${containersParam}`;
             } else {
                 url = `/api/history?since=${this.cursor}`;
             }
@@ -248,6 +251,9 @@ class HistoryChart {
                     this.targetPoint = null;
                     this.draw(1);
                 }
+            } else {
+                this.updateStatus();
+                this.draw(1);
             }
         } catch (error) {
             if (error.name !== 'AbortError' && this.status) this.status.textContent = 'History unavailable';

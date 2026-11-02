@@ -182,11 +182,51 @@ class SamplingTests(unittest.TestCase):
                     self.assertEqual(len(cdata['points']), 1)
                     self.assertEqual(cdata['capacity']['cpu_threads'], 4)
 
-                # Stack endpoint
+                # Stack endpoint - case insensitive matching
                 with urlopen(f'{url}/api/history/stack?name=proj') as res:
                     sdata = json.load(res)
                     self.assertEqual(sdata['stack'], 'proj')
                     self.assertIn('new_1', sdata['containers'])
+
+                with urlopen(f'{url}/api/history/stack?name=Proj') as res:
+                    sdata = json.load(res)
+                    self.assertEqual(sdata['stack'], 'Proj')
+                    self.assertIn('new_1', sdata['containers'])
+
+                # Stack endpoint with container_names param
+                with urlopen(f'{url}/api/history/stack?name=custom-stack&containers=new_1') as res:
+                    sdata = json.load(res)
+                    self.assertEqual(sdata['stack'], 'custom-stack')
+                    self.assertIn('new_1', sdata['containers'])
+
+                # Container endpoint - leading slash and case insensitivity
+                with urlopen(f'{url}/api/history/container?name=/new_1') as res:
+                    cdata = json.load(res)
+                    self.assertEqual(cdata['name'], 'new_1')
+
+                with urlopen(f'{url}/api/history/container?name=New_1') as res:
+                    cdata = json.load(res)
+                    self.assertEqual(cdata['name'], 'new_1')
+
+                # Known in cached_data but empty history returns 200 with points: []
+                with patch.object(app, 'cached_data', {
+                    'system': {'cpus': 4, 'mem_total_bytes': 1024**3},
+                    'stacks': {
+                        'Sourcehub-console': {
+                            'name': 'Sourcehub-console',
+                            'containers': [{'name': 'sourcehub-console_web_1', 'stack': 'sourcehub-console'}]
+                        }
+                    }
+                }):
+                    with urlopen(f'{url}/api/history/stack?name=Sourcehub-console') as res:
+                        empty_stack = json.load(res)
+                        self.assertEqual(empty_stack['points'], [])
+                        self.assertIn('sourcehub-console_web_1', empty_stack['containers'])
+
+                    with urlopen(f'{url}/api/history/container?name=sourcehub-console_web_1') as res:
+                        empty_cont = json.load(res)
+                        self.assertEqual(empty_cont['points'], [])
+                        self.assertEqual(empty_cont['name'], 'sourcehub-console_web_1')
 
                 # 404 for unknown container/stack
                 with self.assertRaises(HTTPError) as err:
