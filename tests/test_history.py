@@ -228,6 +228,33 @@ class SamplingTests(unittest.TestCase):
                         self.assertEqual(empty_cont['points'], [])
                         self.assertEqual(empty_cont['name'], 'sourcehub-console_web_1')
 
+                # Test /api/stats/top endpoint
+                with urlopen(f'{url}/api/stats/top?range=3600&sort=cpu') as res:
+                    top_stats = json.load(res)
+                    self.assertEqual(top_stats['range_label'], '1 hour')
+                    self.assertIn('containers', top_stats)
+                    self.assertGreaterEqual(len(top_stats['containers']), 1)
+                    names = [c['name'] for c in top_stats['containers']]
+                    self.assertIn('db_1', names)
+                    first_c = top_stats['containers'][0]
+                    self.assertEqual(first_c['name'], 'db_1')
+                    self.assertGreater(first_c['avg_cpu'], 0)
+                    self.assertIn('max_cpu', first_c)
+                    self.assertIn('avg_mem_formatted', first_c)
+
+                # Test 24h, 7d, 30d range labels and sort modes
+                for r_sec, expected_label in [(86400, '24 hours'), (604800, '7 days'), (2592000, '30 days'), (0, 'All')]:
+                    with urlopen(f'{url}/api/stats/top?range={r_sec}&sort=mem') as res:
+                        data = json.load(res)
+                        self.assertEqual(data['range_label'], expected_label)
+                        self.assertEqual(data['sort'], 'mem')
+
+                # Test invalid range/sort parameter validation
+                with self.assertRaises(HTTPError) as err:
+                    urlopen(f'{url}/api/stats/top?range=invalid')
+                self.assertEqual(err.exception.code, 400)
+                err.exception.close()
+
                 # 404 for unknown container/stack
                 with self.assertRaises(HTTPError) as err:
                     urlopen(f'{url}/api/history/container?name=nonexistent')

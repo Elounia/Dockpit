@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased — 2026-11-01
+## 1.2.0 — 2026-11-09
 
+- Add Resource Statistics & Logs leaderboard modal (`/api/stats/top` and `/api/history/top`) ranking containers by highest CPU, memory, or combined usage across 1 hour, 24 hours, 7 days, 30 days, or all time.
+- Add persistent 5-minute bucket rollups SQLite tracking (`ResourceUsageTracker`) with automatic 35-day retention cleanup and in-memory live snapshot fallback.
+- Add inline collapsible container log terminal within leaderboard cards featuring live search, timestamp toggling, copy, and log download.
+- Add quick action links directly from leaderboard items to container inspection charts.
+- Fix drawer tabs visibility leaking into non-container modals by enforcing strict `[hidden]` CSS specificity.
+- Ensure resilient frontend fallback synthesizing rankings from live container data if the stats backend is temporarily unreachable.
 - Fix container and stack history lookups: support case-insensitive matching (for lowercase Compose projects and capitalized stack titles), leading slashes, container IDs, and custom browser-assigned stack groupings.
 - Fall back to cached daemon state to return empty sample points rather than 404 while history accumulates, preventing "History unavailable" errors.
 - Trigger immediate full-range reload when toggling history ranges (5m/15m/1h) in container and stack charts.

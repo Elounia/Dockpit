@@ -1240,7 +1240,7 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                 return
             self.send_body(target.read_bytes(), types[target.suffix])
             return
-        if path in ("/healthz", "/readyz", "/api/diagnostics", "/api/history", "/api/history/container", "/api/history/stack", "/api/stats"):
+        if path in ("/healthz", "/readyz", "/api/diagnostics", "/api/history", "/api/history/container", "/api/history/stack", "/api/history/top", "/api/stats", "/api/stats/top"):
             with cache_lock:
                 data = dict(cached_data)
                 status = dict(poll_status)
@@ -1252,6 +1252,18 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                 self.send_json({"status": "ok", "version": __version__})
             elif path == "/readyz":
                 self.send_json({"ready": not stale, "stale": stale}, 503 if stale else 200)
+            elif path in ("/api/stats/top", "/api/history/top"):
+                try:
+                    range_param = params.get("range", ["3600"])[0]
+                    range_sec = 0 if range_param.lower() in ("0", "all") else max(0, int(range_param))
+                    sort_by = params.get("sort", ["cpu"])[0].lower()
+                    limit = min(200, max(1, int(params.get("limit", ["50"])[0])))
+                except (ValueError, TypeError):
+                    self.send_json({"error": "Invalid range or sort parameters"}, 400)
+                    return
+                with cache_lock:
+                    res = container_history.get_top_resources(range_seconds=range_sec, sort_by=sort_by, limit=limit, now=time.time())
+                self.send_json(res)
             elif path == "/api/history/container" or (path == "/api/history" and "container" in params):
                 name = params.get("name", [params.get("container", [""])[0]])[0]
                 try:

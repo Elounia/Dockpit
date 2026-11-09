@@ -1815,6 +1815,7 @@ async function inspectContainer(name, initialTab = 'usage') {
     const tabsBar = document.getElementById('drawerTabs');
     if (tabsBar) {
         tabsBar.hidden = false;
+        tabsBar.classList.remove('hidden');
         tabsBar.querySelectorAll('.drawer-tab-btn').forEach(btn => {
             btn.setAttribute('aria-selected', btn.dataset.drawerTab === initialTab ? 'true' : 'false');
         });
@@ -1954,7 +1955,10 @@ function openModal(title, subtitle, content, iconClass, onRefresh) {
     stopLogs();
     modalGeneration++;
     const tabs = document.getElementById('drawerTabs');
-    if (tabs) tabs.hidden = true;
+    if (tabs) {
+        tabs.hidden = true;
+        tabs.classList.add('hidden');
+    }
     if (document.getElementById('modalOverlay').classList.contains('hidden')) modalPreviousFocus = document.activeElement;
     document.getElementById('modalTitle').textContent = title;
     document.getElementById('modalSubtitle').textContent = subtitle;
@@ -1969,14 +1973,413 @@ function closeModal() {
     containerChart?.destroy();
     containerChart = null;
     stopLogs();
+    stopAllInlineLogs();
     const tabs = document.getElementById('drawerTabs');
-    if (tabs) tabs.hidden = true;
+    if (tabs) {
+        tabs.hidden = true;
+        tabs.classList.add('hidden');
+    }
     modalGeneration++;
     modalPreviousFocus?.focus();
     document.getElementById('modalOverlay').classList.add('hidden');
     document.getElementById('modalContent').innerHTML = '';
     checkAutoResort();
 }
+
+let statsModalState = {
+    range: 3600,
+    sort: 'cpu',
+    query: '',
+    data: null,
+    loading: false,
+    expandedLogs: new Set(),
+    logTimers: new Map(),
+    logAborts: new Map()
+};
+
+function stopAllInlineLogs() {
+    for (const timer of statsModalState.logTimers.values()) {
+        clearTimeout(timer);
+    }
+    statsModalState.logTimers.clear();
+    for (const abort of statsModalState.logAborts.values()) {
+        abort.abort();
+    }
+    statsModalState.logAborts.clear();
+}
+
+function stopInlineLogs(name) {
+    if (statsModalState.logTimers.has(name)) {
+        clearTimeout(statsModalState.logTimers.get(name));
+        statsModalState.logTimers.delete(name);
+    }
+    if (statsModalState.logAborts.has(name)) {
+        statsModalState.logAborts.get(name).abort();
+        statsModalState.logAborts.delete(name);
+    }
+}
+
+async function refreshInlineLogs(name) {
+    if (!statsModalState.expandedLogs.has(name) || document.hidden) return;
+    stopInlineLogs(name);
+    const abort = new AbortController();
+    statsModalState.logAborts.set(name, abort);
+    const safeId = name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const pre = document.getElementById(`statsLogText-${safeId}`);
+    const status = document.getElementById(`statsLogStatus-${safeId}`);
+    const tsInput = document.getElementById(`statsLogTs-${safeId}`);
+    const timestamps = tsInput && tsInput.checked ? 1 : 0;
+
+    try {
+        const res = await fetch(`/api/logs?name=${encodeURIComponent(name)}&tail=100&timestamps=${timestamps}`, { signal: abort.signal });
+        if (!res.ok) throw new Error('Logs unavailable');
+        const text = await res.text();
+        if (!statsModalState.expandedLogs.has(name)) return;
+        if (pre) {
+            const searchInput = document.getElementById(`statsLogSearch-${safeId}`);
+            const query = searchInput ? searchInput.value.toLowerCase() : '';
+            const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+            pre.textContent = text.split('\n').filter(line => !query || line.toLowerCase().includes(query)).join('\n') || 'No matching log lines';
+            if (follow) pre.scrollTop = pre.scrollHeight;
+        }
+        if (status) status.textContent = 'Updated ' + new Date().toLocaleTimeString();
+    } catch (err) {
+        if (err.name !== 'AbortError' && status) status.textContent = 'Logs unavailable';
+    } finally {
+        if (statsModalState.expandedLogs.has(name) && !document.hidden) {
+            const timer = setTimeout(() => refreshInlineLogs(name), 3000);
+            statsModalState.logTimers.set(name, timer);
+        }
+    }
+}
+
+function toggleInlineLogs(name) {
+    const safeId = name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const container = document.getElementById(`statsLogs-${safeId}`);
+    if (!container) return;
+
+    if (statsModalState.expandedLogs.has(name)) {
+        statsModalState.expandedLogs.delete(name);
+        stopInlineLogs(name);
+        container.classList.add('hidden');
+        const btn = document.querySelector(`[data-stats-action="toggle-logs"][data-container="${CSS.escape(name)}"]`);
+        if (btn) btn.innerHTML = '<i class="fa-solid fa-terminal text-cyan-400"></i> Logs';
+    } else {
+        statsModalState.expandedLogs.add(name);
+        container.classList.remove('hidden');
+        const btn = document.querySelector(`[data-stats-action="toggle-logs"][data-container="${CSS.escape(name)}"]`);
+        if (btn) btn.innerHTML = '<i class="fa-solid fa-chevron-up text-cyan-400"></i> Hide logs';
+
+        const searchInput = document.getElementById(`statsLogSearch-${safeId}`);
+        if (searchInput && !searchInput.dataset.bound) {
+            searchInput.dataset.bound = 'true';
+            searchInput.addEventListener('input', () => refreshInlineLogs(name));
+        }
+        const tsInput = document.getElementById(`statsLogTs-${safeId}`);
+        if (tsInput && !tsInput.dataset.bound) {
+            tsInput.dataset.bound = 'true';
+            tsInput.addEventListener('change', () => refreshInlineLogs(name));
+        }
+        refreshInlineLogs(name);
+    }
+}
+
+function renderStatsView() {
+    const contentEl = document.getElementById('modalContent');
+    if (!contentEl) return;
+    const data = statsModalState.data;
+    if (!data) return;
+
+    const ranges = [
+        { sec: 3600, label: '1h' },
+        { sec: 86400, label: '24h' },
+        { sec: 604800, label: '7d' },
+        { sec: 2592000, label: '30d' },
+        { sec: 0, label: 'All' }
+    ];
+    const sorts = [
+        { id: 'cpu', label: 'CPU' },
+        { id: 'mem', label: 'RAM' },
+        { id: 'combined', label: 'Combined' }
+    ];
+
+    const currentRange = statsModalState.range;
+    const currentSort = statsModalState.sort;
+    const allContainers = data.containers || [];
+    const query = (statsModalState.query || '').trim().toLowerCase();
+    const filtered = allContainers.filter(c => {
+        if (!query) return true;
+        return (c.name || '').toLowerCase().includes(query) ||
+               (c.stack || '').toLowerCase().includes(query) ||
+               (c.service || '').toLowerCase().includes(query);
+    });
+
+    let topCpu = allContainers.length ? [...allContainers].sort((a,b) => b.avg_cpu - a.avg_cpu)[0] : null;
+    let topMem = allContainers.length ? [...allContainers].sort((a,b) => b.avg_mem_bytes - a.avg_mem_bytes)[0] : null;
+
+    let html = `
+    <div class="stats-view">
+        <div class="stats-ctrl-bar">
+            <div class="segmented" role="group" aria-label="Time range">
+                ${ranges.map(r => `
+                    <button class="qf-btn" data-stats-range="${r.sec}" aria-pressed="${currentRange === r.sec ? 'true' : 'false'}">${r.label}</button>
+                `).join('')}
+            </div>
+            <div class="segmented" role="group" aria-label="Sort metric">
+                ${sorts.map(s => `
+                    <button class="qf-btn" data-stats-sort="${s.id}" aria-pressed="${currentSort === s.id ? 'true' : 'false'}">${s.label}</button>
+                `).join('')}
+            </div>
+            <input type="search" id="statsSearchInput" placeholder="Filter containers…" aria-label="Filter containers" class="stats-search-input" value="${escapeHtml(statsModalState.query)}">
+        </div>
+
+        <div class="stats-kpi-grid">
+            <div class="stats-kpi-card">
+                <span class="stats-kpi-label">Top CPU</span>
+                <span class="stats-kpi-value">${topCpu ? escapeHtml(topCpu.name) : '—'}</span>
+                <span class="stats-kpi-sub">${topCpu ? `Avg: ${topCpu.avg_cpu}% · Peak: ${topCpu.max_cpu}%` : 'No data'}</span>
+            </div>
+            <div class="stats-kpi-card">
+                <span class="stats-kpi-label">Top RAM</span>
+                <span class="stats-kpi-value">${topMem ? escapeHtml(topMem.name) : '—'}</span>
+                <span class="stats-kpi-sub">${topMem ? `Avg: ${escapeHtml(topMem.avg_mem_formatted)} · Peak: ${escapeHtml(topMem.max_mem_formatted)}` : 'No data'}</span>
+            </div>
+            <div class="stats-kpi-card">
+                <span class="stats-kpi-label">Timeframe</span>
+                <span class="stats-kpi-value">${escapeHtml(data.range_label || 'Selected period')}</span>
+                <span class="stats-kpi-sub">${allContainers.length} containers recorded</span>
+            </div>
+        </div>
+
+        <div class="stats-list">
+    `;
+
+    if (!filtered.length) {
+        html += `
+            <div class="p-8 text-center text-slate-400 border border-slate-800 rounded-lg bg-slate-950/40">
+                <p class="text-sm"><i class="fa-solid fa-magnifying-glass mb-2 text-slate-500 text-lg"></i></p>
+                <p>No containers found for the selected timeframe or search query.</p>
+                <p class="text-xs text-slate-500 mt-1">Select a different time range or clear the search filter.</p>
+            </div>
+        `;
+    } else {
+        filtered.forEach((c, index) => {
+            const rank = index + 1;
+            const safeId = c.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+            const isLogsOpen = statsModalState.expandedLogs.has(c.name);
+            const cpuBarClass = c.avg_cpu >= 80 ? 'critical' : c.avg_cpu >= 50 ? 'warning' : '';
+            const cpuWidth = Math.min(100, Math.max(0, c.avg_cpu));
+            
+            const memRef = c.mem_limit_bytes > 0 ? c.mem_limit_bytes : (c.max_mem_bytes > 0 ? c.max_mem_bytes * 1.2 : 1);
+            const memWidth = Math.min(100, Math.max(0, (c.avg_mem_bytes / memRef) * 100));
+
+            html += `
+            <div class="stats-card">
+                <div class="stats-card-header">
+                    <div class="stats-card-left">
+                        <span class="stats-rank-num ${rank === 1 ? 'stats-rank-1' : ''}">${rank}</span>
+                        <span class="state-dot ${c.state === 'running' ? '' : 'inactive'}" title="${c.state === 'running' ? 'Running' : 'Stopped'}"></span>
+                        <span class="stats-card-title">${escapeHtml(c.name)}</span>
+                        ${c.stack ? `<span class="stats-stack-pill">${escapeHtml(c.stack)}</span>` : ''}
+                        <span class="stats-duration-pill">${escapeHtml(c.duration_formatted)} tracked</span>
+                    </div>
+                    <div class="stats-card-actions">
+                        <button data-stats-action="toggle-logs" data-container="${escapeHtml(c.name)}" class="stats-btn-logs" aria-label="Toggle logs for ${escapeHtml(c.name)}">
+                            <i class="fa-solid ${isLogsOpen ? 'fa-chevron-up' : 'fa-terminal'}"></i> ${isLogsOpen ? 'Hide logs' : 'Logs'}
+                        </button>
+                        <button data-stats-action="inspect" data-container="${escapeHtml(c.name)}" class="stats-btn-chart" aria-label="View history chart for ${escapeHtml(c.name)}">
+                            <i class="fa-solid fa-chart-line"></i> Chart
+                        </button>
+                    </div>
+                </div>
+
+                <div class="stats-metrics-row">
+                    <div class="stats-metric-col">
+                        <div class="stats-metric-top">
+                            <span class="stats-metric-name">CPU</span>
+                            <span class="stats-metric-numbers">
+                                <strong>${c.avg_cpu}%</strong> <span class="muted">avg</span>
+                                <span class="stats-sep">·</span>
+                                <span class="muted">Peak:</span> <strong>${c.max_cpu}%</strong>
+                            </span>
+                        </div>
+                        <div class="thin-bar">
+                            <span class="${cpuBarClass}" style="width: ${cpuWidth}%;"></span>
+                        </div>
+                    </div>
+
+                    <div class="stats-metric-col">
+                        <div class="stats-metric-top">
+                            <span class="stats-metric-name">RAM</span>
+                            <span class="stats-metric-numbers">
+                                <strong>${escapeHtml(c.avg_mem_formatted)}</strong> <span class="muted">avg</span>
+                                <span class="stats-sep">·</span>
+                                <span class="muted">Peak:</span> <strong>${escapeHtml(c.max_mem_formatted)}</strong>
+                                ${c.mem_limit_formatted && c.mem_limit_formatted !== '—' ? `<span class="stats-sep">·</span><span class="muted">Limit: ${escapeHtml(c.mem_limit_formatted)}</span>` : ''}
+                            </span>
+                        </div>
+                        <div class="thin-bar">
+                            <span class="mem-fill" style="width: ${memWidth}%;"></span>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="statsLogs-${safeId}" class="stats-inline-logs ${isLogsOpen ? '' : 'hidden'}">
+                    <div class="stats-inline-logs-header">
+                        <div class="flex items-center gap-2">
+                            <input type="search" id="statsLogSearch-${safeId}" placeholder="Filter logs..." class="bg-slate-950 border border-slate-700 rounded px-2.5 py-0.5 text-xs text-slate-300">
+                            <label class="text-[11px] text-slate-400 flex items-center gap-1 cursor-pointer">
+                                <input type="checkbox" id="statsLogTs-${safeId}" checked class="rounded border-slate-700"> Timestamps
+                            </label>
+                            <span id="statsLogStatus-${safeId}" class="text-[11px] text-slate-500">Fetching logs…</span>
+                        </div>
+                        <div class="flex items-center gap-1.5">
+                            <button data-stats-action="copy-inline-logs" data-container="${escapeHtml(c.name)}" class="text-xs px-2.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700/60 cursor-pointer">Copy</button>
+                            <button data-stats-action="download-inline-logs" data-container="${escapeHtml(c.name)}" class="text-xs px-2.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700/60 cursor-pointer">Download</button>
+                            <button data-stats-action="open-full-logs" data-container="${escapeHtml(c.name)}" class="text-xs px-2.5 py-0.5 rounded bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-300 border border-indigo-500/40 cursor-pointer">Full view ↗</button>
+                        </div>
+                    </div>
+                    <pre id="statsLogText-${safeId}" class="stats-inline-logs-pre">Fetching logs output…</pre>
+                </div>
+            </div>
+            `;
+        });
+    }
+
+    html += `
+        </div>
+    </div>
+    `;
+
+    contentEl.innerHTML = html;
+
+    const searchInput = document.getElementById('statsSearchInput');
+    if (searchInput) {
+        searchInput.addEventListener('input', () => {
+            statsModalState.query = searchInput.value;
+            renderStatsView();
+            const freshInput = document.getElementById('statsSearchInput');
+            if (freshInput) {
+                freshInput.focus();
+                freshInput.setSelectionRange(freshInput.value.length, freshInput.value.length);
+            }
+        });
+    }
+
+    for (const cName of statsModalState.expandedLogs) {
+        refreshInlineLogs(cName);
+    }
+}
+
+function fallbackTopStats() {
+    const data = (typeof dashboardData === 'function' ? dashboardData() : latestData) || latestData;
+    const containers = [];
+    if (data && data.stacks) {
+        for (const stack of Object.values(data.stacks)) {
+            for (const c of (stack.containers || [])) {
+                const mem = Number(c.mem_used_bytes || 0);
+                const cpu = Number(c.cpu_perc || 0);
+                containers.push({
+                    name: c.name,
+                    stack: c.stack || stack.name || 'default',
+                    service: c.service || '',
+                    avg_cpu: cpu,
+                    max_cpu: cpu,
+                    avg_mem_bytes: mem,
+                    avg_mem_formatted: formatBytesNoDec(mem),
+                    max_mem_bytes: mem,
+                    max_mem_formatted: formatBytesNoDec(mem),
+                    samples: 1,
+                    duration_formatted: 'Live'
+                });
+            }
+        }
+    }
+    const sort = statsModalState.sort;
+    if (sort === 'mem') {
+        containers.sort((a, b) => b.avg_mem_bytes - a.avg_mem_bytes);
+    } else if (sort === 'combined') {
+        containers.sort((a, b) => (b.avg_cpu + (b.avg_mem_bytes / (1024 * 1024 * 100))) - (a.avg_cpu + (a.avg_mem_bytes / (1024 * 1024 * 100))));
+    } else {
+        containers.sort((a, b) => b.avg_cpu - a.avg_cpu);
+    }
+    const rangeLabels = {
+        3600: '1 hour',
+        86400: '24 hours',
+        604800: '7 days',
+        2592000: '30 days',
+        0: 'All time'
+    };
+    return {
+        range_seconds: statsModalState.range,
+        range_label: rangeLabels[statsModalState.range] || 'Live',
+        sort: sort,
+        containers: containers.slice(0, 50)
+    };
+}
+
+async function fetchAndRenderStats() {
+    stopAllInlineLogs();
+    statsModalState.loading = true;
+    const contentEl = document.getElementById('modalContent');
+    if (contentEl && !statsModalState.data) {
+        contentEl.innerHTML = `
+            <div class="p-12 text-center text-slate-400">
+                <i class="fa-solid fa-circle-notch fa-spin text-2xl text-indigo-400 mb-3"></i>
+                <p>Loading resource statistics and historical usage…</p>
+            </div>
+        `;
+    }
+    const generation = modalGeneration;
+    try {
+        let res = await fetch(`/api/stats/top?range=${statsModalState.range}&sort=${statsModalState.sort}&limit=50`);
+        if (!res.ok) {
+            res = await fetch(`/api/history/top?range=${statsModalState.range}&sort=${statsModalState.sort}&limit=50`);
+        }
+        if (!res.ok) throw new Error('Could not fetch top statistics');
+        const data = await res.json();
+        if (generation !== modalGeneration) return;
+        statsModalState.data = data;
+        renderStatsView();
+    } catch (err) {
+        if (generation !== modalGeneration) return;
+        const fallback = fallbackTopStats();
+        if (fallback.containers && fallback.containers.length > 0) {
+            statsModalState.data = fallback;
+            renderStatsView();
+            return;
+        }
+        if (contentEl) {
+            contentEl.innerHTML = `
+                <div class="p-8 text-center text-slate-400 border border-slate-800 rounded-lg bg-slate-950/40">
+                    <p class="text-amber-400 mb-2"><i class="fa-solid fa-triangle-exclamation"></i> Could not load resource statistics</p>
+                    <p class="text-xs text-slate-500">Check Dockpit backend and connectivity, then try again.</p>
+                    <button data-action="resource-stats" class="mt-4 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs hover:bg-indigo-500 cursor-pointer">Retry</button>
+                </div>
+            `;
+        }
+    } finally {
+        statsModalState.loading = false;
+    }
+}
+
+function openResourceStats(range = 3600, sort = 'cpu') {
+    statsModalState.range = range;
+    statsModalState.sort = sort;
+    statsModalState.query = '';
+    statsModalState.expandedLogs.clear();
+    stopAllInlineLogs();
+
+    openModal(
+        'Resource Statistics & Logs',
+        'Containers ranked by highest CPU and memory usage over time',
+        '<div class="p-12 text-center text-slate-400"><i class="fa-solid fa-circle-notch fa-spin text-2xl text-indigo-400 mb-3"></i><p>Loading resource statistics…</p></div>',
+        'fa-chart-column text-indigo-400',
+        () => fetchAndRenderStats()
+    );
+    fetchAndRenderStats();
+}
+
 
 window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeModal();
@@ -2085,6 +2488,47 @@ async function showDiagnostics() {
     }
 }
 document.addEventListener('click', event => {
+    const statsRangeBtn = event.target.closest('[data-stats-range]');
+    if (statsRangeBtn) {
+        statsModalState.range = Number(statsRangeBtn.dataset.statsRange);
+        fetchAndRenderStats();
+        return;
+    }
+    const statsSortBtn = event.target.closest('[data-stats-sort]');
+    if (statsSortBtn) {
+        statsModalState.sort = statsSortBtn.dataset.statsSort;
+        fetchAndRenderStats();
+        return;
+    }
+    const statsActionBtn = event.target.closest('[data-stats-action]');
+    if (statsActionBtn) {
+        const action = statsActionBtn.dataset.statsAction;
+        const container = statsActionBtn.dataset.container;
+        if (action === 'toggle-logs') {
+            toggleInlineLogs(container);
+        } else if (action === 'inspect') {
+            inspectContainer(container, 'usage');
+        } else if (action === 'open-full-logs') {
+            inspectContainer(container, 'logs');
+        } else if (action === 'copy-inline-logs') {
+            const safeId = container.replace(/[^a-zA-Z0-9_-]/g, '_');
+            const pre = document.getElementById(`statsLogText-${safeId}`);
+            if (pre) copyText(pre.textContent, statsActionBtn);
+        } else if (action === 'download-inline-logs') {
+            const safeId = container.replace(/[^a-zA-Z0-9_-]/g, '_');
+            const pre = document.getElementById(`statsLogText-${safeId}`);
+            if (pre) {
+                const url = URL.createObjectURL(new Blob([pre.textContent], {type:'text/plain;charset=utf-8'}));
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = container + '.log';
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+            }
+        }
+        return;
+    }
+
     const button = event.target.closest('[data-action]');
     if (!button || event.target.closest('a')) return;
     const value = button.dataset.value;
@@ -2094,6 +2538,7 @@ document.addEventListener('click', event => {
         card: () => openTopCardModal(value), filter: () => setQuickFilter(value),
         inspect: () => inspectContainer(value), logs: () => viewLogs(value),
         'stack-usage': () => toggleStackUsage(value),
+        'resource-stats': () => openResourceStats(),
         copy: () => copyText(value, button), 'copy-logs': () => copyText(document.getElementById('logText')?.textContent, button),
         organize: () => organizeStacks(value), 'stack-assign': () => assignStack(), 'stack-reset': () => assignStack(true),
         'stack-select': () => { document.querySelectorAll('.stack-choice:not([hidden]) input').forEach(input => { input.checked = true; }); updateStackSelection(); },
@@ -2159,6 +2604,7 @@ document.addEventListener('visibilitychange', () => {
         historyChart.stop();
         clearTimeout(logTimer);
         logAbort?.abort();
+        stopAllInlineLogs();
     } else {
         if (autoRefresh) { fetchStats(); startInterval(); historyChart.start(); }
         if (logState && !logState.paused) refreshLogs();

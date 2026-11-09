@@ -184,6 +184,25 @@ def main():
             page.locator('.raw-details summary').click()
             assert page.locator('#diagnosticsText').is_visible()
             page.locator('[data-action=close]').click()
+            # Stats & Logs Leaderboard View Check
+            # Stats & Logs Leaderboard View Check
+            page.locator('#statsBtn').click()
+            page.wait_for_function("() => document.getElementById('modalTitle')?.textContent.includes('Resource Statistics & Logs')")
+            page.wait_for_function("() => Boolean(document.querySelector('.stats-card'))")
+            assert 'TOP CPU' in page.locator('#modalContent').inner_text()
+            assert 'TOP RAM' in page.locator('#modalContent').inner_text()
+            assert page.locator('#modalContent img').count() == 0
+            page.locator('[data-stats-range="86400"]').click()
+            page.wait_for_function("() => document.querySelector('[data-stats-range=\"86400\"]')?.getAttribute('aria-pressed') === 'true'")
+            page.locator('[data-stats-sort="mem"]').click()
+            page.wait_for_function("() => document.querySelector('[data-stats-sort=\"mem\"]')?.getAttribute('aria-pressed') === 'true'")
+            stats_logs_btn = page.locator('[data-stats-action=toggle-logs]').first
+            stats_logs_btn.click()
+            page.wait_for_function("() => !document.querySelector('.stats-inline-logs')?.classList.contains('hidden')")
+            assert page.locator('.stats-inline-logs:not(.hidden) pre').first.is_visible()
+            assert page.locator('#modalContent img').count() == 0
+            stats_logs_btn.click()
+            page.locator('[data-action=close]').click()
             for card in ['cpu', 'gpu', 'memory', 'storage', 'system']:
                 page.locator(f'[data-action=card][data-value={card}]').click()
                 assert page.locator('#modalContent').inner_text()

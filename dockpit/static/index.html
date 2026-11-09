@@ -16,6 +16,7 @@
         <h1>Dockpit <span class="muted">/ Overview</span></h1>
     </div>
     <div class="header-actions">
+        <button data-action="resource-stats" id="statsBtn" class="stats-header-btn" title="Resource statistics and logs" aria-label="Resource statistics and logs"><i class="fa-solid fa-chart-column"></i> <span id="statsBtnText">Stats &amp; Logs</span></button>
         <button data-action="diagnostics" id="systemIndicator"><span class="state-dot" id="liveDot"></span><span id="statusText">Connecting…</span></button>
         <button data-action="auto" aria-label="Pause automatic refresh"><i id="toggleIcon" class="fa-solid fa-pause"></i><span id="toggleText">Pause</span></button>
         <button data-action="refresh" aria-label="Refresh measurements"><i class="fa-solid fa-rotate"></i></button>
@@ -44,6 +45,7 @@
 <button data-action="filter" data-value="starting" id="qf-starting" class="qf-btn">Starting / created</button>
 <button data-action="filter" data-value="ports" id="qf-ports" class="qf-btn">Published ports</button>
 </div></details>
+        <button data-action="resource-stats" id="toolbarStatsBtn" class="toolbar-stats-btn" title="View containers ranked by resource consumption over time"><i class="fa-solid fa-chart-pie"></i> <span>Top Resources &amp; Logs</span></button>
         <button data-action="organize">Organize stacks</button>
         <button data-action="expand" id="expandAll" aria-label="Expand all stacks" title="Expand all stacks">↕</button>
     </div>
