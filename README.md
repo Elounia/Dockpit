@@ -11,22 +11,23 @@ No third-party Python runtime dependencies. Browser assets are included and work
 
 ## Preview
 
-![Dockpit dashboard with host metrics and Compose stacks](assets/screenshot-overview.png)
+![Dockpit live overview with host metrics, CPU/RAM/GPU activity, and Compose stacks](assets/screenshot-overview.png)
+
+### Historical Resource Usage (Stacks & Containers)
+
+![Dockpit historical view showing 7-day stack rankings, GPU/VRAM usage, and host timeline](assets/screenshot-history.png)
 
 ## Features
 
-- Containers grouped by Compose project or Swarm stack, including stopped containers. Unassigned containers sharing an image repository are grouped automatically; CubeCoders AMP instances appear under AMP.
-- Organize stacks with searchable bulk selection, existing or new stack names, and a reset to automatic grouping. Choices persist in this browser; container names keep assignments stable across recreation.
-- Host CPU, RAM and storage metrics; Docker CPU totals normalized to host capacity.
-- GPU card beside CPU with device details, utilization and VRAM where supported; NVIDIA GPU/VRAM per container. See [GPU setup and driver support](docs/DOCKER.md#gpu-monitoring).
-- Cache-adjusted container memory (`Used Memory = max(0, usage - inactive_file)`), per-container limits and network I/O totals.
-- Status filters for running, stopped, paused, starting/created, and containers with published ports. Needs attention highlights unhealthy, dead and restarting containers; stopped containers are a neutral category. Sort by CPU or RAM to find resource-heavy workloads.
-- CPU/RAM sparklines with up to one hour of in-memory history. History resets on restart.
-- Search, sorting and persistent filters/expanded stacks in browser local storage.
-- Log snapshots refreshed every three seconds, with pause, search, timestamps, copy and download.
-- Container details including restart count, exit code and OOM status. Environment variables and healthcheck log output are excluded from inspection responses.
-- Diagnostics, measurement timestamps, stale-data warnings, liveness and readiness endpoints.
-- Optional labels for application names, icons, links and hiding containers.
+- **Live & History views:** Switch between real-time stack/container monitoring (**Live**) and a full-width historical workspace (**History**) ranking stacks and containers across 1h, 24h, 7d, 30d, or all tracked time.
+- **Persistent 35-day SQLite rollups:** Records 5-minute rollups for host, stack, and container CPU, RAM, and GPU/VRAM usage (`stats.db`), powering multi-day host timelines, stack charts, and container inspection charts.
+- **Stack grouping:** Containers grouped by Compose project or Swarm stack, including stopped containers. Unassigned containers sharing an image repository are grouped automatically; CubeCoders AMP instances appear under AMP.
+- **Browser stack organization:** Searchable bulk selection, existing or new stack names, and reset to automatic grouping. Choices persist in browser storage across container recreation.
+- **Host & GPU telemetry:** Host CPU, RAM, primary/secondary storage, and GPU cards (device details, utilization, VRAM where supported; NVIDIA GPU/VRAM per container). See [GPU setup and driver support](docs/DOCKER.md#gpu-monitoring).
+- **Cache-adjusted container memory:** `Used Memory = max(0, usage - inactive_file)`, per-container limits, and network I/O totals.
+- **Filters & sorting:** Status filters for running, stopped, paused, starting/created, and published ports; sort by CPU, RAM, container count, or name.
+- **Logs & inspection:** Collapsible inline logs in History and live log drawer refreshed every 3s with pause, search, timestamps, copy, and download. Excludes environment variables and healthcheck output.
+- **Diagnostics & labels:** Measurement availability, stale-data warnings, liveness/readiness endpoints, and optional `dockpit.*` labels for names, icons, links, and hiding helper containers.
 
 ## Quickstart — Linux and Docker Compose
 
@@ -99,6 +100,12 @@ See [SECURITY.md](SECURITY.md) for private vulnerability reporting and [remote a
 | `DOCKPIT_ROOT_DIR` | `/host/root` when mounted, otherwise `/` | Host filesystem |
 | `DOCKPIT_SECONDARY_STORAGE_PATH` | Auto-detected | Path visible inside Dockpit, e.g. `/host/root/mnt/data` |
 | `DOCKPIT_SECONDARY_STORAGE_LABEL` | `Data Storage` | Storage display name |
+| `DOCKPIT_STATS_DB` | `~/.dockpit/stats.db` | SQLite path for 35-day CPU/RAM/GPU rollups |
+| `DOCKPIT_HIDE_PREFIXES` | *(empty)* | Comma-separated container name prefixes to hide from inventory & rollups |
+| `DOCKPIT_HIDE_LABELS` | *(empty)* | Comma-separated label keys (`"true"`) to hide helper containers |
+| `DOCKPIT_STALE_CONTAINER_TTL` | `86400` | Seconds before long-stopped containers are hidden as stale |
+| `DOCKPIT_EPHEMERAL_CONTAINER_TTL` | `3600` | Seconds before exited/created one-off/test containers are hidden |
+| `DOCKPIT_AUTO_PRUNE_STALE` | `0` | Opt-in (`1`) removal of stale ephemeral containers when socket allows |
 
 Unavailable host measurements are marked as unavailable. A snapshot becomes stale after the greater of 30 seconds or three poll intervals. Poll failures preserve the last snapshot and are reported in Diagnostics.
 

@@ -13,42 +13,77 @@
 <header class="app-header shell">
     <div class="brand">
         <img src="/static/icon.svg" alt="Dockpit Logo" class="brand-icon" width="28" height="28">
-        <h1>Dockpit <span class="muted">/ Overview</span></h1>
+        <h1>Dockpit</h1>
+        <nav class="view-switcher" aria-label="Dashboard views">
+            <button type="button" id="navLive" class="view-tab" data-action="view" data-value="live" aria-pressed="true">Live</button>
+            <button type="button" id="navHistory" class="view-tab" data-action="view" data-value="history" aria-pressed="false">History</button>
+        </nav>
     </div>
     <div class="header-actions">
-        <button data-action="diagnostics" id="systemIndicator"><span class="state-dot" id="liveDot"></span><span id="statusText">Connecting…</span></button>
-        <button data-action="auto" aria-label="Pause automatic refresh"><i id="toggleIcon" class="fa-solid fa-pause"></i><span id="toggleText">Pause</span></button>
-        <button data-action="refresh" aria-label="Refresh measurements"><i class="fa-solid fa-rotate"></i></button>
+        <button type="button" data-action="diagnostics" id="systemIndicator"><span class="state-dot" id="liveDot"></span><span id="statusText">Connecting…</span></button>
+        <button type="button" data-action="auto" aria-label="Pause automatic refresh"><i id="toggleIcon" class="fa-solid fa-pause"></i><span id="toggleText">Pause</span></button>
+        <button type="button" data-action="refresh" aria-label="Refresh measurements"><i class="fa-solid fa-rotate"></i></button>
     </div>
 </header>
 <main class="shell">
-    <div class="status-line"><button id="issuesSummary" data-action="filter" data-value="issues">Waiting for health…</button><button id="dataWarning" data-action="diagnostics" class="hidden"></button></div>
-    <div class="host-metrics-grid">
-<button class="summary-tile" data-action="card" data-value="cpu" aria-label="Host CPU details"><span class="muted">CPU</span><span class="big-value" id="sysCpu">—</span><span class="thin-bar"><span id="sysCpuBar"></span></span><span class="tile-sub" id="sysCpuCores">—</span></button>
-<button class="summary-tile" data-action="card" data-value="memory"><span class="muted">RAM</span><span class="big-value" id="sysRam">—</span><span class="thin-bar"><span id="sysRamBar"></span></span><span class="tile-sub" id="sysRamSub">—</span></button>
-<button class="summary-tile" data-action="card" data-value="storage"><span class="muted">Storage</span><span class="big-value" id="sysNvmeStats">—</span><span class="thin-bar" id="sysNvmeWrap" title="System storage"><span id="sysNvmeBar"></span></span><span class="thin-bar" id="sysDataWrap" title="Secondary storage" hidden><span id="sysDataBar"></span></span><span class="tile-sub" id="storageSub">—</span></button>
-<button class="summary-tile" data-action="card" data-value="system"><span class="muted">Containers</span><span class="big-value" id="sysHealth">—</span><span class="thin-bar"><span id="sysHealthBar"></span></span><span class="tile-sub" id="sysUptime">—</span></button>
-<button class="summary-tile" data-action="card" data-value="gpu"><span class="muted">GPU</span><span class="big-value" id="sysGpu">—</span><span class="thin-bar"><span id="sysGpuBar"></span></span><span class="tile-sub" id="sysGpuName">—</span></button>
-</div>
-    <section class="history-panel" aria-label="Host resource history">
-        <div class="chart-heading"><span>Host activity <span class="chart-legend">CPU <span class="muted">/ RAM</span></span></span><div class="segmented chart-ranges" aria-label="History range"><button data-range="300" aria-pressed="true">5m</button><button data-range="900" aria-pressed="false">15m</button><button data-range="3600" aria-pressed="false">1h</button></div></div>
-        <div class="chart-wrap"><canvas id="hostHistory" role="img" aria-label="Host CPU and RAM resource history"></canvas><div id="historyTooltip" hidden></div></div>
-        <div class="chart-footer"><span id="historyStatus">Collecting samples…</span><span>Host CPU / RAM</span></div>
+    <section id="liveView">
+        <div class="status-line">
+            <button type="button" id="issuesSummary" data-action="filter" data-value="issues">Waiting for health…</button>
+            <button type="button" id="dataWarning" data-action="diagnostics" class="hidden"></button>
+        </div>
+        <div class="host-metrics-grid">
+            <button type="button" class="summary-tile" data-action="card" data-value="cpu" aria-label="Host CPU details"><span class="tile-label">CPU</span><span class="big-value" id="sysCpu">—</span><span class="thin-bar"><span id="sysCpuBar"></span></span><span class="tile-sub" id="sysCpuCores">—</span></button>
+            <button type="button" class="summary-tile" data-action="card" data-value="memory"><span class="tile-label">RAM</span><span class="big-value" id="sysRam">—</span><span class="thin-bar"><span id="sysRamBar"></span></span><span class="tile-sub" id="sysRamSub">—</span></button>
+            <button type="button" class="summary-tile" data-action="card" data-value="storage"><span class="tile-label">Storage</span><span class="big-value" id="sysNvmeStats">—</span><span class="thin-bar" id="sysNvmeWrap" title="System storage"><span id="sysNvmeBar"></span></span><span class="thin-bar" id="sysDataWrap" title="Secondary storage" hidden><span id="sysDataBar"></span></span><span class="tile-sub" id="storageSub">—</span></button>
+            <button type="button" class="summary-tile" data-action="card" data-value="system"><span class="tile-label">Containers</span><span class="big-value" id="sysHealth">—</span><span class="thin-bar"><span id="sysHealthBar"></span></span><span class="tile-sub" id="sysUptime">—</span></button>
+            <button type="button" class="summary-tile" data-action="card" data-value="gpu"><span class="tile-label">GPU</span><span class="big-value" id="sysGpu">—</span><span class="thin-bar"><span id="sysGpuBar"></span></span><span class="tile-sub" id="sysGpuName">—</span></button>
+        </div>
+        <section class="history-panel" aria-label="Host resource history">
+            <div class="chart-heading">
+                <span class="chart-title">Host activity <span class="chart-legend"><span class="legend-cpu">CPU</span> <span class="muted">/</span> <span class="legend-ram">RAM</span><span id="hostGpuLegend" class="legend-gpu" hidden> <span class="muted">/</span> GPU</span></span></span>
+                <div class="segmented chart-ranges" aria-label="History range">
+                    <button type="button" data-range="300" aria-pressed="true">5m</button>
+                    <button type="button" data-range="900" aria-pressed="false">15m</button>
+                    <button type="button" data-range="3600" aria-pressed="false">1h</button>
+                    <button type="button" data-range="86400" aria-pressed="false">24h</button>
+                    <button type="button" data-range="604800" aria-pressed="false">7d</button>
+                    <button type="button" data-range="2592000" aria-pressed="false">30d</button>
+                </div>
+            </div>
+            <div class="chart-wrap"><canvas id="hostHistory" role="img" aria-label="Host CPU, RAM, and GPU resource history"></canvas><div id="historyTooltip" hidden></div></div>
+            <div class="chart-footer"><span id="historyStatus">Collecting samples…</span><span id="historyMeta">Host CPU / RAM</span></div>
+        </section>
+        <div class="toolbar">
+            <input type="search" id="searchInput" aria-label="Search stacks and containers" placeholder="Search stacks and containers…">
+            <div class="segmented quick-filters" role="group" aria-label="Container status">
+                <button type="button" data-action="filter" data-value="all" id="qf-all" class="qf-btn">All <span id="count-all">0</span></button>
+                <button type="button" data-action="filter" data-value="running" id="qf-running" class="qf-btn">Running</button>
+                <button type="button" data-action="filter" data-value="stopped" id="qf-stopped" class="qf-btn">Stopped</button>
+                <button type="button" data-action="filter" data-value="issues" id="qf-issues" class="qf-btn">Needs attention</button>
+            </div>
+            <label class="sort-label">Sort <select id="sortBy"><option value="cpu">Highest CPU</option><option value="mem">Highest RAM</option><option value="containers">Most containers</option><option value="name">Name</option></select></label>
+            <details class="filters"><summary>More filters</summary><div class="filter-popover">
+                <button type="button" data-action="filter" data-value="paused" id="qf-paused" class="qf-btn">Paused</button>
+                <button type="button" data-action="filter" data-value="starting" id="qf-starting" class="qf-btn">Starting / created</button>
+                <button type="button" data-action="filter" data-value="ports" id="qf-ports" class="qf-btn">Published ports</button>
+            </div></details>
+            <button type="button" data-action="organize">Organize stacks</button>
+            <button type="button" data-action="expand" id="expandAll" aria-label="Expand all stacks" title="Expand all stacks">↕</button>
+        </div>
+        <div class="list-heading"><span>Stack / Container</span><span>CPU</span><span>RAM</span><div class="list-heading-actions"><button type="button" id="orderPausedPill" class="order-paused-pill" hidden aria-label="Order paused. Click to re-sort">Order paused · Re-sort</button></div><span></span></div>
+        <div id="stacksContainer"></div>
     </section>
-    <div class="toolbar">
-        <input type="search" id="searchInput" aria-label="Search stacks and containers" placeholder="Search stacks and containers…">
-        <div class="segmented quick-filters" role="group" aria-label="Container status"><button data-action="filter" data-value="all" id="qf-all" class="qf-btn">All <span id="count-all">0</span></button><button data-action="filter" data-value="running" id="qf-running" class="qf-btn">Running</button><button data-action="filter" data-value="stopped" id="qf-stopped" class="qf-btn">Stopped</button><button data-action="filter" data-value="issues" id="qf-issues" class="qf-btn">Needs attention</button></div>
-        <label class="sort-label">Sort <select id="sortBy"><option value="cpu">Highest CPU</option><option value="mem">Highest RAM</option><option value="containers">Most containers</option><option value="name">Name</option></select></label>
-        <details class="filters"><summary>More filters</summary><div class="filter-popover">
-<button data-action="filter" data-value="paused" id="qf-paused" class="qf-btn">Paused</button>
-<button data-action="filter" data-value="starting" id="qf-starting" class="qf-btn">Starting / created</button>
-<button data-action="filter" data-value="ports" id="qf-ports" class="qf-btn">Published ports</button>
-</div></details>
-        <button data-action="organize">Organize stacks</button>
-        <button data-action="expand" id="expandAll" aria-label="Expand all stacks" title="Expand all stacks">↕</button>
-    </div>
-    <div class="list-heading"><span>Stack / Container</span><span>CPU</span><span>RAM</span><div class="list-heading-actions"><button id="orderPausedPill" class="order-paused-pill" hidden aria-label="Order paused. Click to re-sort">Order paused · Re-sort</button></div><span></span></div>
-    <div id="stacksContainer"></div>
+
+    <section id="historyView" class="history-workspace" hidden aria-label="Historical resource usage">
+        <div class="history-ws-head">
+            <div>
+                <h2 class="history-ws-title">Historical Resource Usage</h2>
+                <p class="history-ws-sub">Track which stacks and containers consumed CPU, RAM, and GPU over time</p>
+            </div>
+            <button type="button" class="history-refresh-btn" data-stats-action="reload"><i class="fa-solid fa-rotate"></i> Refresh</button>
+        </div>
+        <div id="historyViewContent"></div>
+    </section>
 </main>
 <footer class="app-footer shell">
     <div class="footer-left">
@@ -78,13 +113,18 @@
                     </div>
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
-                    <button id="modalActionBtn" class="text-xs px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white transition flex items-center gap-1 cursor-pointer">
+                    <button type="button" id="modalActionBtn" class="drawer-action-btn">
                         <i class="fa-solid fa-rotate"></i> Reload
                     </button>
-                    <button data-action="close" class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center transition cursor-pointer">
+                    <button type="button" data-action="close" class="drawer-close-btn" aria-label="Close panel">
                         <i class="fa-solid fa-xmark"></i>
                     </button>
                 </div>
+            </div>
+            <div id="drawerTabs" class="drawer-tabs" hidden>
+                <button type="button" class="drawer-tab-btn" data-drawer-tab="usage" aria-selected="true"><i class="fa-solid fa-chart-line"></i> Usage</button>
+                <button type="button" class="drawer-tab-btn" data-drawer-tab="details" aria-selected="false"><i class="fa-solid fa-circle-info"></i> Details</button>
+                <button type="button" class="drawer-tab-btn" data-drawer-tab="logs" aria-selected="false"><i class="fa-solid fa-terminal"></i> Logs</button>
             </div>
             <div id="modalContent" class="p-5 overflow-y-auto max-h-[75vh] space-y-4">
                 <!-- Injected dynamically -->

@@ -27,7 +27,7 @@ def main():
         row['ports'] = '0.0.0.0:8080->80/tcp'
         rows.append(row)
     with patch.object(app, 'attach_container_gpu'):
-        rows[0].update(cpu_perc=12.5, mem_used_bytes=64 * 1024**2, pids=3)
+        rows[0].update(cpu_perc=12.5, mem_used_bytes=64 * 1024**2, mem_limit_bytes=512 * 1024**2, pids=3)
         app.cached_data = app.aggregate_snapshot(rows, system, 'socket')
     rows[0].update(gpu_perc=25, gpu_memory_bytes=256 * 1024**2, gpu_stats_available=True)
     app.history.extend([{'timestamp': time.time()-10, 'host_cpu': 10, 'host_memory': 25}, {'timestamp': time.time(), 'host_cpu': 20, 'host_memory': 30}])
@@ -139,7 +139,7 @@ def main():
             assert page.locator('.host-metrics-grid').evaluate('(el) => getComputedStyle(el).gridTemplateColumns.split(" ").length') == 5
             assert page.locator('#sysGpuName').inner_text() == attack
             assert '25.0%' in page.locator('#stacksContainer').inner_text()
-            assert 'VRAM 256 MB' in page.locator('#stacksContainer').inner_text()
+            assert 'VRAM 256 MiB' in page.locator('#stacksContainer').inner_text()
             links = page.locator('#stacksContainer a').evaluate_all('(links) => links.map(link => link.href)')
             assert 'http://127.0.0.1:8080/' in links, links
             assert 'https://example.com/app' in links
@@ -147,6 +147,23 @@ def main():
             page.wait_for_function("() => document.getElementById('modalContent').textContent.includes('OOM killed: Yes')")
             assert page.locator('#modalContent img').count() == 0
             assert attack in page.locator('#modalContent').inner_text()
+            # Iteration 3 Section 2: Drawer tabs: Usage (default), Details, Logs
+            assert page.locator('#drawerTabs').is_visible()
+            assert page.locator('.drawer-tab-btn[data-drawer-tab=usage]').get_attribute('aria-selected') == 'true'
+            assert page.locator('#containerHistory').is_visible()
+            # Verify container history chart has custom memory limit dotted line support
+            assert page.evaluate("() => Boolean(containerChart && containerChart.capacity && containerChart.capacity.has_custom_limit)")
+            # Switch to Details tab
+            page.locator('.drawer-tab-btn[data-drawer-tab=details]').click()
+            assert page.locator('#drawerTabDetails').is_visible()
+            assert not page.locator('#drawerTabUsage').is_visible()
+            # Switch to Logs tab
+            page.locator('.drawer-tab-btn[data-drawer-tab=logs]').click()
+            assert page.locator('#drawerTabLogs').is_visible()
+            assert not page.locator('#drawerTabDetails').is_visible()
+            # Switch back to Usage tab
+            page.locator('.drawer-tab-btn[data-drawer-tab=usage]').click()
+            assert page.locator('#drawerTabUsage').is_visible()
             page.locator('[data-action=close]').click()
             page.locator('[data-action=logs][data-value=broken]').click()
             page.wait_for_function("() => document.getElementById('logText')?.textContent.includes('normal log line')")
@@ -167,6 +184,27 @@ def main():
             page.locator('.raw-details summary').click()
             assert page.locator('#diagnosticsText').is_visible()
             page.locator('[data-action=close]').click()
+            # History workspace check (By Stack & By Container + inline logs)
+            page.locator('#navHistory').click()
+            page.wait_for_function("() => !document.getElementById('historyView').hidden")
+            page.wait_for_function("() => Boolean(document.querySelector('.stats-card'))")
+            assert 'TOP CPU' in page.locator('#historyView').inner_text()
+            assert 'TOP RAM' in page.locator('#historyView').inner_text()
+            assert page.locator('#historyView img').count() == 0
+            page.locator('[data-stats-group="container"]').click()
+            page.wait_for_function("() => document.querySelector('[data-stats-group=\"container\"]')?.getAttribute('aria-pressed') === 'true'")
+            page.locator('[data-stats-range="86400"]').click()
+            page.wait_for_function("() => document.querySelector('[data-stats-range=\"86400\"]')?.getAttribute('aria-pressed') === 'true'")
+            page.locator('[data-stats-sort="mem"]').click()
+            page.wait_for_function("() => document.querySelector('[data-stats-sort=\"mem\"]')?.getAttribute('aria-pressed') === 'true'")
+            stats_logs_btn = page.locator('[data-stats-action=toggle-logs]').first
+            stats_logs_btn.click()
+            page.wait_for_function("() => !document.querySelector('.stats-inline-logs')?.classList.contains('hidden')")
+            assert page.locator('.stats-inline-logs:not(.hidden) pre').first.is_visible()
+            assert page.locator('#historyView img').count() == 0
+            stats_logs_btn.click()
+            page.locator('#navLive').click()
+            page.wait_for_function("() => !document.getElementById('liveView').hidden")
             for card in ['cpu', 'gpu', 'memory', 'storage', 'system']:
                 page.locator(f'[data-action=card][data-value={card}]').click()
                 assert page.locator('#modalContent').inner_text()
@@ -204,9 +242,10 @@ def main():
             assert 'Your choice' in page.locator('#stackChoices').inner_text()
             page.locator('[data-action=stack-reset]').click()
             assert page.evaluate('dashboardData().total_stacks') == 1
+            assert page.locator('#stacksContainer h2').all_text_contents() == ['Demo']
             page.get_by_role('button', name='Organize stacks', exact=True).click()
             page.locator('[data-action=stack-select]').click()
-            page.locator('#stackDestination').fill('Games')
+            page.locator('#stackDestination').fill('games')
             page.locator('[data-action=stack-assign]').click()
             assert page.locator('#stacksContainer h2').all_text_contents() == ['Games']
             assert page.locator('[data-action=logs]').count() == 2
@@ -214,6 +253,7 @@ def main():
             assert page.evaluate("dashboardData().stacks.Games.total_mem_bytes") == 64 * 1024**2
             assert page.evaluate("dashboardData().stacks.Games.total_pids") == 3
             assert page.evaluate("dashboardData().stacks.Games.total_containers") == 2
+            assert page.evaluate("() => Object.values(dashboardData().stacks).every(s => /^[A-Z<]/.test(s.name) && s.containers.every(c => /^[A-Z<]/.test(c.display_name)))")
             assert page.evaluate('window.dockpitXss') is None
             # A failed storage write keeps the previous organization intact.
             page.get_by_role('button', name='Organize stacks', exact=True).click()
@@ -257,6 +297,7 @@ def main():
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
             page.screenshot(path='/tmp/dockpit-intel-mobile.png', full_page=True)
             page.locator('[data-action=close]').click()
+            page.set_viewport_size({'width': 1440, 'height': 1100})
 
             # Verify stable list identity: DOM nodes patched in place, focus survived
             page.locator('#qf-all').click()
@@ -306,6 +347,24 @@ def main():
                 expandedStacks.clear();
                 return pillShownWhileEngaged;
             }""")
+
+            # Iteration 3 Section 2: Per-stack usage graph and container band highlighting
+            page.locator('#qf-all').click()
+            if page.locator('#expandAll').get_attribute('aria-label') == 'Expand all stacks':
+                page.locator('#expandAll').click()
+            assert page.locator('[data-action=stack-usage]').count() >= 1
+            page.locator('[data-action=stack-usage]').first.click()
+            assert page.locator('.stack-usage-panel:not([hidden])').is_visible()
+            assert page.locator('.stack-usage-panel canvas').is_visible()
+            # Hovering container row highlights its band in the stack chart
+            page.locator('.container-row[data-value=broken]').first.hover()
+            assert page.evaluate("() => { const chart = [...activeStackCharts.values()][0]; return chart ? chart.highlighted === 'broken' : false; }")
+            page.mouse.move(0, 0)
+            assert page.evaluate("() => { const chart = [...activeStackCharts.values()][0]; return chart ? chart.highlighted === null : true; }")
+            # Clicking Usage button again collapses panel and stops chart
+            page.locator('[data-action=stack-usage]').first.click()
+            assert page.locator('.stack-usage-panel:not([hidden])').count() == 0
+            assert page.evaluate("() => activeStackCharts.size === 0")
 
             assert not errors, errors
             assert not external, external

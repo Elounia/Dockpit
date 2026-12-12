@@ -1,6 +1,12 @@
 function escapeHtml(value) {
     return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[ch]));
 }
+function capitalize(str) {
+    if (!str || typeof str !== 'string') return '';
+    const s = str.trim().replace(/^\/+/, '');
+    if (!s) return '';
+    return s.charAt(0).toUpperCase() + s.slice(1);
+}
 function escapedView(value) {
     if (typeof value === 'string') return escapeHtml(value);
     if (Array.isArray(value)) return value.map(escapedView);
@@ -21,7 +27,7 @@ function savePreferences() {
 }
 const preferences = loadPreferences();
 let latestData = null;
-const stackAssignments = new Map(Object.entries(preferences.stackAssignments || {}).filter(([name, stack]) => typeof stack === 'string' && stack.trim() && stack.length <= 120));
+const stackAssignments = new Map(Object.entries(preferences.stackAssignments || {}).filter(([name, stack]) => typeof stack === 'string' && stack.trim() && stack.length <= 120).map(([name, stack]) => [name, capitalize(stack)]));
 let modalGeneration = 0;
 let modalPreviousFocus = null;
 let autoRefresh = true;
@@ -109,22 +115,28 @@ async function fetchStats(force = false) {
     } finally { statsPending = false; }
 }
 
-function formatBytesNoDec(numBytes) {
+function formatDiskBytes(numBytes) {
     if (!numBytes || numBytes <= 0) return '0 B';
     const num = Number(numBytes);
-    const tb = 1024 * 1024 * 1024 * 1024;
-    const gb = 1024 * 1024 * 1024;
-    const mb = 1024 * 1024;
-    if (num >= tb) {
-        return Math.round(num / tb) + ' TB';
-    }
-    if (num >= gb) {
-        return Math.round(num / gb) + ' GB';
-    }
-    if (num >= mb) {
-        return Math.round(num / mb) + ' MB';
-    }
-    return Math.round(num) + ' B';
+    const tb = 1000 * 1000 * 1000 * 1000;
+    const gb = 1000 * 1000 * 1000;
+    const mb = 1000 * 1000;
+    if (num >= tb) return `${(num / tb).toFixed(1)} TB`;
+    if (num >= gb) return `${Math.round(num / gb)} GB`;
+    if (num >= mb) return `${Math.round(num / mb)} MB`;
+    return `${Math.round(num)} B`;
+}
+
+function formatMemBytes(numBytes) {
+    if (!numBytes || numBytes <= 0 || !Number.isFinite(Number(numBytes))) return '0 B';
+    const num = Number(numBytes);
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(num) / Math.log(1024)));
+    return `${(num / Math.pow(1024, i)).toFixed(i > 1 ? 1 : 0).replace(/\.0$/, '')} ${units[i]}`;
+}
+
+function formatBytesNoDec(numBytes) {
+    return formatMemBytes(numBytes);
 }
 
 function cleanGpuName(rawName) {
@@ -170,11 +182,13 @@ function renderPortChips(portsStr) {
 }
 
 function findContainer(name) {
+    if (!name) return null;
     const data = dashboardData();
     if (!data || !data.stacks) return null;
+    const q = String(name).toLowerCase();
     for (const stack of Object.values(data.stacks)) {
         for (const c of stack.containers || []) {
-            if (c.name === name || c.display_name === name) return c;
+            if (c.name === name || c.display_name === name || (c.name && c.name.toLowerCase() === q) || (c.display_name && c.display_name.toLowerCase() === q)) return c;
         }
     }
     return null;
@@ -192,16 +206,21 @@ function updateTopKPIs(data) {
         el.style.width = `${Math.min(100, Math.max(0, value || 0))}%`;
         el.className = value >= 90 ? 'critical' : value >= 75 ? 'warning' : '';
     };
-    text('sysCpu', sys.host_cpu_pct == null ? 'Unavailable' : `${sys.host_cpu_pct.toFixed(1)}%`);
+    const cpuMissing = sys.host_cpu_pct == null;
+    text('sysCpu', cpuMissing ? 'Unavailable' : `${sys.host_cpu_pct.toFixed(1)}%`);
+    const sysCpuEl = document.getElementById('sysCpu');
+    if (sysCpuEl) sysCpuEl.classList.toggle('no-metrics', cpuMissing);
     text('sysCpuCores', `${sys.cpus || 1} cores · Docker ${(data.docker_host_cpu_perc || 0).toFixed(1)}%`);
     bar('sysCpuBar', sys.host_cpu_pct);
     text('sysRam', sys.mem_used_formatted || 'Unavailable');
+    const sysRamEl = document.getElementById('sysRam');
+    if (sysRamEl) sysRamEl.classList.toggle('no-metrics', !sys.mem_used_formatted || sys.mem_used_formatted === 'Unavailable');
     text('sysRamSub', `of ${sys.mem_total_formatted || '—'} · ${sys.mem_pct == null ? '—' : sys.mem_pct.toFixed(1)}%\nDocker ${data.docker_total_mem_str ?? 'Unavailable'}`);
     bar('sysRamBar', sys.mem_pct);
 
     const disk = sys.root_disk || {};
     const dataDisk = sys.data_disk;
-    text('sysNvmeStats', disk.total_bytes == null ? 'Unavailable' : formatBytesNoDec(disk.used_bytes));
+    text('sysNvmeStats', disk.total_bytes == null ? 'Unavailable' : formatDiskBytes(disk.used_bytes));
     bar('sysNvmeBar', disk.pct);
     const dataWrap = document.getElementById('sysDataWrap');
     if (dataWrap) {
@@ -209,12 +228,12 @@ function updateTopKPIs(data) {
             dataWrap.hidden = false;
             bar('sysDataBar', dataDisk.pct);
             const nvmeWrap = document.getElementById('sysNvmeWrap');
-            if (nvmeWrap) nvmeWrap.title = `Root: ${formatBytesNoDec(disk.used_bytes)} / ${formatBytesNoDec(disk.total_bytes)} (${disk.pct ?? 0}%)`;
-            dataWrap.title = `Data: ${formatBytesNoDec(dataDisk.used_bytes)} / ${formatBytesNoDec(dataDisk.total_bytes)} (${dataDisk.pct ?? 0}%)`;
-            text('storageSub', `Root ${disk.pct ?? '—'}% · Data ${dataDisk.pct ?? '—'}% of ${formatBytesNoDec(dataDisk.total_bytes)}`);
+            if (nvmeWrap) nvmeWrap.title = `Root: ${formatDiskBytes(disk.used_bytes)} / ${formatDiskBytes(disk.total_bytes)} (${disk.pct ?? 0}%)`;
+            dataWrap.title = `Data: ${formatDiskBytes(dataDisk.used_bytes)} / ${formatDiskBytes(dataDisk.total_bytes)} (${dataDisk.pct ?? 0}%)`;
+            text('storageSub', `Root ${disk.pct ?? '—'}% · Data ${dataDisk.pct ?? '—'}% of ${formatDiskBytes(dataDisk.total_bytes)}`);
         } else {
             dataWrap.hidden = true;
-            text('storageSub', `of ${formatBytesNoDec(disk.total_bytes)} · ${disk.pct ?? '—'}% used`);
+            text('storageSub', `of ${formatDiskBytes(disk.total_bytes)} · ${disk.pct ?? '—'}% used`);
         }
     }
 
@@ -368,11 +387,12 @@ function renderGpuDetailsModal(gpu) {
 
 function renderCpuDetailsModal(sys, cpu) {
     const view = escapedView(dashboardData());
-    const hostCpu = (sys.host_cpu_pct == null ? 'Unavailable' : sys.host_cpu_pct.toFixed(1));
+    const cpuMeasured = sys.host_cpu_pct != null && Number.isFinite(Number(sys.host_cpu_pct));
+    const hostCpuVal = cpuMeasured ? Number(sys.host_cpu_pct) : 0;
+    const hostCpuLabel = cpuMeasured ? `${hostCpuVal.toFixed(1)}%` : 'Not measured';
     const dockerTotal = (view.docker_total_cpu || 0).toFixed(1);
-    const hostShare = ((dockerTotal / (sys.cpus || 1)) || 0).toFixed(1);
+    const hostShare = Number(((Number(dockerTotal) / (sys.cpus || 1)) || 0).toFixed(1));
 
-    // Collect and sort containers by CPU
     let allContainers = [];
     if (view.stacks) {
         Object.values(view.stacks).forEach(s => {
@@ -380,110 +400,84 @@ function renderCpuDetailsModal(sys, cpu) {
         });
     }
     allContainers.sort((a, b) => b.cpu_perc - a.cpu_perc);
-    const topContainers = allContainers.slice(0, 5);
+    const topContainers = allContainers.slice(0, 6);
 
-    const flagsHtml = (cpu.flags || []).map(f => `
-        <span class="text-[10px] font-mono bg-slate-950 px-2 py-0.5 rounded border border-slate-800 text-slate-300">${f}</span>
-    `).join('') || '<span class="text-xs text-slate-500">No flags reported</span>';
+    const flagsHtml = (cpu.flags || []).map(f => `<span class="drawer-flag-chip">${f}</span>`).join('') || '<span class="muted">No flags reported</span>';
 
     const topTableHtml = topContainers.map(c => `
-        <tr class="border-b border-slate-800/60 hover:bg-slate-800/30 font-mono text-xs">
-            <td class="py-2.5 px-3 font-medium text-white flex items-center gap-2">
-                <span class="w-2 h-2 rounded-full ${c.health === 'unhealthy' ? 'bg-rose-400' : 'bg-emerald-400'}"></span>
-                <span class="truncate max-w-[200px] cursor-pointer hover:text-indigo-400" data-action="inspect" data-value="${c.name}">${c.name}</span>
+        <tr>
+            <td>
+                <button type="button" class="drawer-row-link" data-action="inspect" data-value="${c.name}">
+                    <span class="state-dot ${c.health === 'unhealthy' ? 'critical' : ''}"></span>
+                    <span class="truncate">${escapeHtml(capitalize(c.display_name || c.name))}</span>
+                </button>
             </td>
-            <td class="py-2.5 px-3 text-slate-400">${c.stack}</td>
-            <td class="py-2.5 px-3 text-amber-300 font-bold">${c.cpu_perc.toFixed(1)}%</td>
-            <td class="py-2.5 px-3 text-slate-400">${c.pids}</td>
-            <td class="py-2.5 px-3 text-right">
-                <button data-action="inspect" data-value="${c.name}" class="text-[11px] px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded border border-slate-700">Details</button>
-            </td>
+            <td class="muted">${escapeHtml(capitalize(c.stack))}</td>
+            <td class="mono cpu-val">${c.cpu_perc.toFixed(1)}%</td>
+            <td class="mono muted">${c.pids}</td>
+            <td class="text-right"><button type="button" data-action="inspect" data-value="${c.name}" class="drawer-mini-btn">Inspect</button></td>
         </tr>
     `).join('');
 
     const content = `
-        <div class="space-y-4">
-            <!-- Top Summary Grid -->
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-microchip text-amber-400"></i> Model</div>
-                    <div class="font-bold text-white text-sm truncate" title="${cpu.model_name || 'Generic CPU'}">${cpu.model_name || 'Generic CPU'}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">${cpu.vendor_id || 'GenuineIntel'}</div>
+        <div class="drawer-stack">
+            <div class="drawer-grid-4">
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Model</div>
+                    <div class="drawer-stat-value truncate" title="${cpu.model_name || 'Generic CPU'}">${cpu.model_name || 'Generic CPU'}</div>
+                    <div class="drawer-stat-sub">${cpu.vendor_id || 'CPU'}</div>
                 </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-layer-group text-cyan-400"></i> Topology</div>
-                    <div class="font-bold text-white text-sm">${sys.cpus || 1} Threads</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">${cpu.cores_per_socket || Math.round((sys.cpus || 1) / 2)} Physical Cores</div>
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Topology</div>
+                    <div class="drawer-stat-value">${sys.cpus || 1} Threads</div>
+                    <div class="drawer-stat-sub">${cpu.cores_per_socket || Math.max(1, Math.round((sys.cpus || 1) / 2))} Physical Cores</div>
                 </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-gauge-high text-emerald-400"></i> Clock &amp; Cache</div>
-                    <div class="font-bold text-white text-sm font-mono">${cpu.cpu_mhz ? Math.round(cpu.cpu_mhz) + ' MHz' : 'Variable'}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">${cpu.cache_size || 'L3 Cache'}</div>
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Clock &amp; Cache</div>
+                    <div class="drawer-stat-value">${cpu.cpu_mhz ? Math.round(cpu.cpu_mhz) + ' MHz' : 'Variable'}</div>
+                    <div class="drawer-stat-sub">${cpu.cache_size || 'L3 Cache'}</div>
                 </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-chart-line text-purple-400"></i> Load Averages</div>
-                    <div class="font-bold text-white text-sm font-mono">${sys.load_str || '-'}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">1m, 5m, 15m</div>
-                </div>
-            </div>
-
-            <!-- Utilization Meters -->
-            <div class="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3">
-                <h4 class="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5"><i class="fa-solid fa-bolt text-amber-400"></i> Real-Time Utilization</h4>
-                <div>
-                    <div class="flex justify-between text-xs font-mono mb-1">
-                        <span class="text-slate-300">Host Total CPU Load</span>
-                        <span class="text-amber-400 font-bold">${hostCpu}%</span>
-                    </div>
-                    <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
-                        <div class="bg-amber-400 h-2 rounded-full progress-bar-smooth" style="width: ${Math.min(100, Math.max(2, parseFloat(hostCpu)))}%"></div>
-                    </div>
-                </div>
-                <div>
-                    <div class="flex justify-between text-xs font-mono mb-1">
-                        <span class="text-slate-300">Docker Aggregate Consumption (${dockerTotal}% cumulative)</span>
-                        <span class="text-cyan-400 font-bold">${hostShare}% of entire machine</span>
-                    </div>
-                    <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
-                        <div class="bg-cyan-400 h-2 rounded-full progress-bar-smooth" style="width: ${Math.min(100, Math.max(2, parseFloat(hostShare)))}%"></div>
-                    </div>
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Load Averages</div>
+                    <div class="drawer-stat-value">${sys.load_str || '—'}</div>
+                    <div class="drawer-stat-sub">1m · 5m · 15m</div>
                 </div>
             </div>
 
-            <!-- Top Consuming Containers -->
-            <div class="bg-slate-950 p-4 rounded-xl border border-slate-800">
-                <h4 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5"><i class="fa-solid fa-fire text-rose-400"></i> Top CPU Consuming Containers</h4>
-                <div class="overflow-x-auto">
-                    <table class="w-full text-left">
-                        <thead>
-                            <tr class="text-[11px] text-slate-500 uppercase tracking-wider border-b border-slate-800">
-                                <th class="pb-2 px-3">Container</th>
-                                <th class="pb-2 px-3">Stack</th>
-                                <th class="pb-2 px-3">CPU %</th>
-                                <th class="pb-2 px-3">PIDs</th>
-                                <th class="pb-2 px-3 text-right">Action</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            ${topTableHtml || '<tr><td colspan="5" class="py-4 text-center text-slate-500">No active containers found</td></tr>'}
-                        </tbody>
+            <div class="drawer-section">
+                <div class="drawer-section-title">Real-time utilization</div>
+                <div class="drawer-meter">
+                    <div class="drawer-meter-head"><span>Host Total CPU Load</span><strong class="${cpuMeasured ? 'cpu-val' : 'muted'}">${hostCpuLabel}</strong></div>
+                    <div class="thin-bar drawer-bar"><span class="bar-cpu${hostCpuVal >= 90 ? ' critical' : hostCpuVal >= 75 ? ' warning' : ''}" style="width: ${cpuMeasured ? Math.min(100, Math.max(2, hostCpuVal)) : 0}%"></span></div>
+                </div>
+                <div class="drawer-meter">
+                    <div class="drawer-meter-head"><span>Docker Aggregate (${dockerTotal}% cumulative)</span><strong class="ram-val">${hostShare}% of host</strong></div>
+                    <div class="thin-bar drawer-bar"><span class="bar-ram" style="width: ${Math.min(100, Math.max(hostShare > 0 ? 2 : 0, hostShare))}%"></span></div>
+                </div>
+            </div>
+
+            <div class="drawer-section">
+                <div class="drawer-section-title">Top CPU consuming containers</div>
+                <div class="drawer-table-wrap">
+                    <table class="drawer-table">
+                        <thead><tr><th>Container</th><th>Stack</th><th>CPU</th><th>PIDs</th><th class="text-right"></th></tr></thead>
+                        <tbody>${topTableHtml || '<tr><td colspan="5" class="muted">No active containers found</td></tr>'}</tbody>
                     </table>
                 </div>
             </div>
 
-            <!-- Instruction Flags -->
-            <div class="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
-                <h4 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5"><i class="fa-solid fa-microchip text-slate-500"></i> Hardware Flags</h4>
-                <div class="flex flex-wrap gap-1.5">${flagsHtml}</div>
-            </div>
+            <details class="raw-details">
+                <summary>Hardware flags (${(cpu.flags || []).length})</summary>
+                <div class="drawer-flags-wrap">${flagsHtml}</div>
+            </details>
         </div>
     `;
 
     openModal(
-        'Host CPU & Processor Architecture',
-        `${cpu.model_name || 'Central Processing Unit'} • ${sys.cpus || 1} Threads`,
+        'Host CPU & Processor',
+        `${cpu.model_name || 'Central Processing Unit'} · ${sys.cpus || 1} Threads`,
         content,
-        'fa-microchip text-amber-400',
+        '',
         () => { fetchStats(true).then(() => openTopCardModal('cpu')); }
     );
 }
@@ -497,114 +491,71 @@ function renderMemoryDetailsModal(sys, mem) {
         });
     }
     allContainers.sort((a, b) => b.mem_used_bytes - a.mem_used_bytes);
-    const topContainers = allContainers.slice(0, 5);
+    const topContainers = allContainers.slice(0, 6);
 
     const topTableHtml = topContainers.map(c => `
-        <tr class="border-b border-slate-800/60 hover:bg-slate-800/30 font-mono text-xs">
-            <td class="py-2.5 px-3 font-medium text-white flex items-center gap-2">
-                <span class="w-2 h-2 rounded-full ${c.health === 'unhealthy' ? 'bg-rose-400' : 'bg-purple-400'}"></span>
-                <span class="truncate max-w-[200px] cursor-pointer hover:text-indigo-400" data-action="inspect" data-value="${c.name}">${c.name}</span>
+        <tr>
+            <td>
+                <button type="button" class="drawer-row-link" data-action="inspect" data-value="${c.name}">
+                    <span class="state-dot ${c.health === 'unhealthy' ? 'critical' : ''}"></span>
+                    <span class="truncate">${escapeHtml(capitalize(c.display_name || c.name))}</span>
+                </button>
             </td>
-            <td class="py-2.5 px-3 text-slate-400">${c.stack}</td>
-            <td class="py-2.5 px-3 text-purple-300 font-bold">${c.mem_used_formatted}</td>
-            <td class="py-2.5 px-3 text-slate-400">${c.has_custom_limit ? c.mem_limit_formatted : 'Host RAM'}</td>
-            <td class="py-2.5 px-3 text-right">
-                <button data-action="inspect" data-value="${c.name}" class="text-[11px] px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded border border-slate-700">Details</button>
-            </td>
+            <td class="muted">${escapeHtml(capitalize(c.stack))}</td>
+            <td class="mono ram-val">${c.mem_used_formatted}</td>
+            <td class="mono muted">${c.has_custom_limit ? c.mem_limit_formatted : 'Host RAM'}</td>
+            <td class="text-right"><button type="button" data-action="inspect" data-value="${c.name}" class="drawer-mini-btn">Inspect</button></td>
         </tr>
     `).join('');
 
+    const dockerMemPct = Number(view.docker_total_mem_perc || 0);
     const content = `
-        <div class="space-y-4">
-            <!-- Top Summary Grid -->
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-memory text-purple-400"></i> Total Physical RAM</div>
-                    <div class="font-bold text-white text-base font-mono">${sys.mem_total_formatted || mem.total_formatted || 'Unavailable'}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">Physical Hardware</div>
+        <div class="drawer-stack">
+            <div class="drawer-grid-4">
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Total Physical RAM</div>
+                    <div class="drawer-stat-value">${sys.mem_total_formatted || mem.total_formatted || 'Unavailable'}</div>
+                    <div class="drawer-stat-sub">Host memory</div>
                 </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-chart-pie text-cyan-400"></i> Real Used (RSS)</div>
-                    <div class="font-bold text-purple-300 text-base font-mono">${sys.mem_used_formatted || mem.used_formatted}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">${sys.mem_pct || 0}% of Host RAM</div>
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Used (RSS)</div>
+                    <div class="drawer-stat-value ram-val">${sys.mem_used_formatted || mem.used_formatted || 'Unavailable'}</div>
+                    <div class="drawer-stat-sub">${sys.mem_pct ?? 0}% of Host RAM</div>
                 </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-leaf text-emerald-400"></i> Available RAM</div>
-                    <div class="font-bold text-emerald-300 text-base font-mono">${mem.available_formatted || 'N/A'}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">Free + Purgeable Cache</div>
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Available RAM</div>
+                    <div class="drawer-stat-value ok-val">${mem.available_formatted || 'N/A'}</div>
+                    <div class="drawer-stat-sub">Free + reclaimable</div>
                 </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-arrow-right-arrow-left text-amber-400"></i> Swap Space</div>
-                    <div class="font-bold text-white text-base font-mono">${mem.swap_used_formatted || '0 B'}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">of ${mem.swap_total_formatted || '0 B'} (${mem.swap_pct || 0}%)</div>
-                </div>
-            </div>
-
-            <!-- Memory Tiers Breakdown -->
-            <div class="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3">
-                <h4 class="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5"><i class="fa-solid fa-sliders text-purple-400"></i> Kernel Memory Distribution</h4>
-                <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs font-mono">
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Active Memory</div>
-                        <div class="text-slate-200 font-bold mt-0.5">${mem.active_formatted || '0 B'}</div>
-                        <div class="text-[10px] text-slate-500">In-use by processes</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Inactive Memory</div>
-                        <div class="text-slate-200 font-bold mt-0.5">${mem.inactive_formatted || '0 B'}</div>
-                        <div class="text-[10px] text-slate-500">Purgeable by kernel</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Page Cache</div>
-                        <div class="text-slate-200 font-bold mt-0.5">${mem.cached_formatted || '0 B'}</div>
-                        <div class="text-[10px] text-slate-500">Filesystem buffers in RAM</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Buffers (Raw IO)</div>
-                        <div class="text-slate-200 font-bold mt-0.5">${mem.buffers_formatted || '0 B'}</div>
-                        <div class="text-[10px] text-slate-500">Block cache</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Shared Memory (Shmem)</div>
-                        <div class="text-slate-200 font-bold mt-0.5">${mem.shmem_formatted || '0 B'}</div>
-                        <div class="text-[10px] text-slate-500">tmpfs and IPC</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">SReclaimable (Slab)</div>
-                        <div class="text-slate-200 font-bold mt-0.5">${mem.sreclaimable_formatted || '0 B'}</div>
-                        <div class="text-[10px] text-slate-500">Kernel directory cache</div>
-                    </div>
-                </div>
-
-                <!-- Progress Bar -->
-                <div class="pt-2">
-                    <div class="flex justify-between text-xs font-mono mb-1">
-                        <span class="text-slate-300">Docker Resident Footprint</span>
-                        <span class="text-purple-300 font-bold">${view.docker_total_mem_str || '0 B'} (${view.docker_total_mem_perc || 0}% host)</span>
-                    </div>
-                    <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
-                        <div class="bg-purple-500 h-2 rounded-full progress-bar-smooth" style="width: ${Math.min(100, Math.max(2, view.docker_total_mem_perc || 0))}%"></div>
-                    </div>
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Swap Space</div>
+                    <div class="drawer-stat-value">${mem.swap_used_formatted || '0 B'}</div>
+                    <div class="drawer-stat-sub">of ${mem.swap_total_formatted || '0 B'} (${mem.swap_pct || 0}%)</div>
                 </div>
             </div>
 
-            <!-- Top Memory Containers -->
-            <div class="bg-slate-950 p-4 rounded-xl border border-slate-800">
-                <h4 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5"><i class="fa-solid fa-memory text-purple-400"></i> Top Memory Consuming Containers</h4>
-                <div class="overflow-x-auto">
-                    <table class="w-full text-left">
-                        <thead>
-                            <tr class="text-[11px] text-slate-500 uppercase tracking-wider border-b border-slate-800">
-                                <th class="pb-2 px-3">Container</th>
-                                <th class="pb-2 px-3">Stack</th>
-                                <th class="pb-2 px-3">Memory (RSS)</th>
-                                <th class="pb-2 px-3">Limit</th>
-                                <th class="pb-2 px-3 text-right">Action</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            ${topTableHtml || '<tr><td colspan="5" class="py-4 text-center text-slate-500">No active containers found</td></tr>'}
-                        </tbody>
+            <div class="drawer-section">
+                <div class="drawer-section-title">Kernel memory distribution</div>
+                <div class="drawer-grid-3">
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Active</div><div class="drawer-stat-value">${mem.active_formatted || '0 B'}</div></div>
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Inactive</div><div class="drawer-stat-value">${mem.inactive_formatted || '0 B'}</div></div>
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Page Cache</div><div class="drawer-stat-value">${mem.cached_formatted || '0 B'}</div></div>
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Buffers</div><div class="drawer-stat-value">${mem.buffers_formatted || '0 B'}</div></div>
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Shared (Shmem)</div><div class="drawer-stat-value">${mem.shmem_formatted || '0 B'}</div></div>
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">SReclaimable</div><div class="drawer-stat-value">${mem.sreclaimable_formatted || '0 B'}</div></div>
+                </div>
+                <div class="drawer-meter" style="margin-top:12px">
+                    <div class="drawer-meter-head"><span>Docker Resident Footprint</span><strong class="ram-val">${view.docker_total_mem_str || '0 B'} (${dockerMemPct}% host)</strong></div>
+                    <div class="thin-bar drawer-bar"><span class="bar-ram" style="width: ${Math.min(100, Math.max(dockerMemPct > 0 ? 2 : 0, dockerMemPct))}%"></span></div>
+                </div>
+            </div>
+
+            <div class="drawer-section">
+                <div class="drawer-section-title">Top RAM consuming containers</div>
+                <div class="drawer-table-wrap">
+                    <table class="drawer-table">
+                        <thead><tr><th>Container</th><th>Stack</th><th>RAM (RSS)</th><th>Limit</th><th class="text-right"></th></tr></thead>
+                        <tbody>${topTableHtml || '<tr><td colspan="5" class="muted">No active containers found</td></tr>'}</tbody>
                     </table>
                 </div>
             </div>
@@ -612,148 +563,75 @@ function renderMemoryDetailsModal(sys, mem) {
     `;
 
     openModal(
-        'Host Memory & Swap Breakdown',
-        `${sys.mem_total_formatted || 'Unavailable'} Physical RAM • ${sys.mem_pct || 0}% Allocated`,
+        'Host Memory & Swap',
+        `${sys.mem_total_formatted || 'Unavailable'} Physical RAM · ${sys.mem_pct ?? 0}% Used`,
         content,
-        'fa-memory text-purple-400',
+        '',
         () => { fetchStats(true).then(() => openTopCardModal('memory')); }
     );
 }
 
 function renderStorageDetailsModal(sys, storage) {
-    const view = escapedView(dashboardData());
     const devices = storage.devices || [];
 
-    let devicesHtml = '';
-    if (devices.length > 0) {
-        devicesHtml = devices.map(d => {
-            const isSsd = d.type.includes('SSD') || d.type.includes('NVMe');
-            const badgeClass = isSsd
-                ? 'bg-cyan-950 text-cyan-300 border-cyan-800/50'
-                : 'bg-emerald-950 text-emerald-300 border-emerald-800/50';
-            const icon = isSsd ? 'fa-bolt text-cyan-400' : 'fa-database text-emerald-400';
-
-            // Partitions rows
-            const partsHtml = (d.partitions || []).map(p => {
-                const usage = p.usage || {};
-                const pct = usage.pct !== undefined ? usage.pct : 0;
-                const barColor = pct > 85 ? 'bg-rose-500' : (pct > 70 ? 'bg-amber-400' : 'bg-cyan-400');
-                return `
-                <div class="p-3 bg-slate-900 rounded-xl border border-slate-800/80 space-y-2">
-                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs">
-                        <div class="flex items-center gap-2">
-                            <span class="font-bold text-white font-mono">${p.device}</span>
-                            <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase">${p.fstype || 'raw'}</span>
-                            ${p.mount ? `<span class="text-xs font-semibold text-cyan-300 bg-cyan-950/70 border border-cyan-800/40 px-2 py-0.5 rounded font-mono">&rarr; ${p.mount}</span>` : '<span class="text-slate-500 text-[11px]">(Unmounted)</span>'}
-                        </div>
-                        <div class="font-mono text-slate-300 text-xs">
-                            ${usage.used_formatted ? `${usage.used_formatted} / ${usage.total_formatted} (${pct}%)` : (p.size_formatted || 'N/A')}
-                        </div>
-                    </div>
-
-                    ${usage.total_bytes ? `
-                    <div class="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
-                        <div class="${barColor} h-1.5 rounded-full progress-bar-smooth" style="width: ${Math.min(100, Math.max(3, pct))}%"></div>
-                    </div>
-                    <div class="flex justify-between text-[11px] text-slate-400 font-mono">
-                        <span>Free: <strong class="text-emerald-400">${usage.free_formatted || '-'}</strong></span>
-                        <span class="truncate max-w-sm text-slate-500" title="${p.id || ''}">ID: ${p.id || p.name}</span>
-                    </div>
-                    ` : `
-                    <div class="text-[11px] text-slate-500 font-mono">Size: ${p.size_formatted}</div>
-                    `}
-                </div>
-                `;
-            }).join('') || '<div class="text-xs text-slate-500 p-2">No partitions detected on this device</div>';
-
+    const devicesHtml = devices.length > 0 ? devices.map(d => {
+        const partsHtml = (d.partitions || []).map(p => {
+            const usage = p.usage || {};
+            const pct = usage.pct !== undefined ? usage.pct : 0;
+            const barClass = pct > 85 ? 'critical' : pct > 70 ? 'warning' : 'bar-ram';
             return `
-            <div class="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3">
-                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                    <div class="flex items-center gap-2.5">
-                        <div class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center">
-                            <i class="fa-solid ${icon} text-sm"></i>
-                        </div>
-                        <div>
-                            <div class="flex items-center gap-2">
-                                <h4 class="font-bold text-white text-sm font-mono">${d.device}</h4>
-                                <span class="text-[10px] font-semibold px-2 py-0.5 rounded-full border ${badgeClass}">${d.type}</span>
-                            </div>
-                            <div class="text-xs text-slate-400">${d.model}</div>
-                        </div>
-                    </div>
-                    <div class="text-right">
-                        <div class="text-base font-bold text-white font-mono">${d.size_formatted}</div>
-                        <div class="text-[11px] text-slate-500 font-mono">Total Capacity</div>
-                    </div>
+            <div class="drawer-stat-box" style="margin-top:8px">
+                <div class="drawer-meter-head">
+                    <span><strong class="mono">${p.device}</strong> <span class="stats-stack-pill">${p.fstype || 'raw'}</span> ${p.mount ? `<span class="port-chip">${p.mount}</span>` : '<span class="muted">(Unmounted)</span>'}</span>
+                    <span class="mono">${usage.used_formatted ? `${usage.used_formatted} / ${usage.total_formatted} (${pct}%)` : (p.size_formatted || 'N/A')}</span>
                 </div>
+                ${usage.total_bytes ? `<div class="thin-bar drawer-bar" style="margin:6px 0"><span class="${barClass}" style="width: ${Math.min(100, Math.max(2, pct))}%"></span></div><div class="drawer-stat-sub">Free: ${usage.free_formatted || '—'} · ${p.id || p.name}</div>` : `<div class="drawer-stat-sub">Size: ${p.size_formatted}</div>`}
+            </div>`;
+        }).join('') || '<p class="muted">No partitions detected</p>';
 
-                <!-- Hardware Identifier Box -->
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs font-mono bg-slate-900/80 p-2.5 rounded-lg border border-slate-800">
-                    <div class="flex items-center justify-between">
-                        <span class="text-slate-400">Serial:</span>
-                        <span class="text-slate-200 select-all font-semibold">${d.serial || 'N/A'}</span>
-                    </div>
-                    <div class="flex items-center justify-between gap-2 min-w-0">
-                        <span class="text-slate-400 shrink-0">Disk ID:</span>
-                        <span class="text-indigo-300 truncate select-all" title="${d.id}">${d.id}</span>
-                        <button data-action="copy" data-value="${d.id}" class="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 transition">
-                            <i class="fa-regular fa-copy"></i>
-                        </button>
-                    </div>
-                </div>
-
-                <!-- Partitions List -->
-                <div class="space-y-2 pt-1">
-                    <div class="text-xs font-bold uppercase tracking-wider text-slate-400">Partitions &amp; Mounts</div>
-                    ${partsHtml}
-                </div>
+        return `
+        <div class="drawer-section">
+            <div class="drawer-meter-head" style="margin-bottom:8px">
+                <div><strong class="mono">${d.device}</strong> <span class="stats-stack-pill">${d.type}</span><div class="drawer-stat-sub">${d.model || 'Block device'}</div></div>
+                <div class="text-right"><div class="drawer-stat-value">${d.size_formatted}</div><div class="drawer-stat-sub">Capacity</div></div>
             </div>
-            `;
-        }).join('');
-    } else {
-        devicesHtml = `
-            <div class="p-6 text-center text-slate-400 bg-slate-950 rounded-xl border border-slate-800">
-                <i class="fa-solid fa-hard-drive text-3xl mb-2 text-slate-500"></i>
-                <p class="font-semibold text-slate-300">Direct sysfs block inspection unavailable</p>
-                <p class="text-xs text-slate-500 mt-1">Mounted volumes are reported via standard filesystem queries.</p>
+            <div class="drawer-grid-2">
+                <div class="drawer-stat-box"><div class="drawer-stat-label">Serial</div><div class="drawer-stat-value">${d.serial || 'N/A'}</div></div>
+                <div class="drawer-stat-box"><div class="drawer-stat-label">Disk ID</div><div class="drawer-stat-value truncate" title="${d.id}">${d.id}</div></div>
             </div>
-        `;
-    }
+            ${partsHtml}
+        </div>`;
+    }).join('') : `
+        <div class="drawer-section"><p class="muted">Direct sysfs block inspection unavailable. Mounted volumes are reported via standard filesystem queries.</p></div>`;
 
     const content = `
-        <div class="space-y-4">
-            <!-- Top Summary -->
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-bolt text-cyan-400"></i> Root System Drive</div>
-                    <div class="font-bold text-white text-base font-mono">${sys.root_disk ? sys.root_disk.used_formatted : '-'} / ${sys.root_disk ? sys.root_disk.total_formatted : '-'}</div>
-                    <div class="text-[11px] text-cyan-300 font-mono mt-0.5">${sys.root_disk ? sys.root_disk.pct : 0}% used (${sys.root_disk ? sys.root_disk.free_formatted : '-'} free)</div>
+        <div class="drawer-stack">
+            <div class="drawer-grid-3">
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Root System Drive</div>
+                    <div class="drawer-stat-value">${sys.root_disk ? sys.root_disk.used_formatted : '—'} / ${sys.root_disk ? sys.root_disk.total_formatted : '—'}</div>
+                    <div class="drawer-stat-sub">${sys.root_disk ? sys.root_disk.pct : 0}% used (${sys.root_disk ? sys.root_disk.free_formatted : '—'} free)</div>
                 </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-database text-emerald-400"></i> Secondary Data Drive</div>
-                    <div class="font-bold text-white text-base font-mono">${sys.data_disk ? sys.data_disk.used_formatted + ' / ' + sys.data_disk.total_formatted : 'None detected'}</div>
-                    <div class="text-[11px] text-emerald-300 font-mono mt-0.5">${sys.data_disk ? sys.data_disk.pct + '% used (' + sys.data_disk.free_formatted + ' free)' : 'Single tier configuration'}</div>
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Secondary Data Drive</div>
+                    <div class="drawer-stat-value">${sys.data_disk ? sys.data_disk.used_formatted + ' / ' + sys.data_disk.total_formatted : 'None'}</div>
+                    <div class="drawer-stat-sub">${sys.data_disk ? sys.data_disk.pct + '% used (' + sys.data_disk.free_formatted + ' free)' : 'Single tier configuration'}</div>
                 </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-brands fa-docker text-indigo-400"></i> Docker Root Directory</div>
-                    <div class="font-bold text-white text-sm font-mono truncate" title="${storage.data_root || '/var/lib/docker'}">${storage.data_root || '/var/lib/docker'}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">Containers, images &amp; volumes</div>
+                <div class="drawer-stat-box">
+                    <div class="drawer-stat-label">Docker Data Root</div>
+                    <div class="drawer-stat-value truncate" title="${storage.data_root || '/var/lib/docker'}">${storage.data_root || '/var/lib/docker'}</div>
+                    <div class="drawer-stat-sub">Containers &amp; volumes</div>
                 </div>
             </div>
-
-            <!-- Physical Drives Inventory -->
-            <div class="space-y-3">
-                <h4 class="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5"><i class="fa-solid fa-server text-indigo-400"></i> Physical Block Devices &amp; Disk IDs</h4>
-                ${devicesHtml}
-            </div>
+            ${devicesHtml}
         </div>
     `;
 
     openModal(
-        'Storage Drives & Filesystem Inventory',
-        `Physical Disks, Drive Numbers, Hardware Serials, IDs & Mounts`,
+        'Storage & Filesystems',
+        'Physical drives, partitions and mount points',
         content,
-        'fa-hard-drive text-cyan-400',
+        '',
         () => { fetchStats(true).then(() => openTopCardModal('storage')); }
     );
 }
@@ -765,98 +643,40 @@ function renderSystemDetailsModal(sys, docker) {
     const unhealthyCount = view.unhealthy_containers || 0;
 
     const content = `
-        <div class="space-y-4">
-            <!-- Top Host Info Grid -->
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-brands fa-linux text-amber-400"></i> Operating System</div>
-                    <div class="font-bold text-white text-sm truncate" title="${docker.os || 'Linux'}">${docker.os || 'Linux'}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">${docker.arch || 'Unknown'}</div>
-                </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-terminal text-cyan-400"></i> Linux Kernel</div>
-                    <div class="font-bold text-white text-sm font-mono truncate" title="${docker.kernel_version || 'Linux'}">${docker.kernel_version || 'Linux'}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">Cgroups v${docker.cgroup_version || '2'}</div>
-                </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-clock text-emerald-400"></i> System Uptime</div>
-                    <div class="font-bold text-emerald-300 text-sm font-mono">${sys.uptime_str || 'N/A'}</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">Continuous Operation</div>
-                </div>
-                <div class="bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <div class="text-slate-400 mb-1 font-semibold flex items-center gap-1.5"><i class="fa-solid fa-microchip text-purple-400"></i> Active Processes</div>
-                    <div class="font-bold text-white text-sm font-mono">${view.total_pids || 0} PIDs</div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">Across all containers</div>
+        <div class="drawer-stack">
+            <div class="drawer-grid-4">
+                <div class="drawer-stat-box"><div class="drawer-stat-label">Operating System</div><div class="drawer-stat-value truncate" title="${docker.os || 'Linux'}">${docker.os || 'Linux'}</div><div class="drawer-stat-sub">${docker.arch || 'Unknown'}</div></div>
+                <div class="drawer-stat-box"><div class="drawer-stat-label">Kernel</div><div class="drawer-stat-value truncate" title="${docker.kernel_version || 'Linux'}">${docker.kernel_version || 'Linux'}</div><div class="drawer-stat-sub">Cgroups v${docker.cgroup_version || '2'}</div></div>
+                <div class="drawer-stat-box"><div class="drawer-stat-label">System Uptime</div><div class="drawer-stat-value ok-val">${sys.uptime_str || 'N/A'}</div><div class="drawer-stat-sub">Host uptime</div></div>
+                <div class="drawer-stat-box"><div class="drawer-stat-label">Active Processes</div><div class="drawer-stat-value">${view.total_pids || 0} PIDs</div><div class="drawer-stat-sub">Across containers</div></div>
+            </div>
+
+            <div class="drawer-section">
+                <div class="drawer-section-title">Docker engine &amp; runtime</div>
+                <div class="drawer-grid-3">
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Docker Engine</div><div class="drawer-stat-value">${docker.docker_version || 'Unknown'}</div><div class="drawer-stat-sub">API ${docker.api_version || 'Unknown'}</div></div>
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Storage Driver</div><div class="drawer-stat-value">${docker.driver || 'overlay2'}</div><div class="drawer-stat-sub">Root storage</div></div>
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">containerd / runc</div><div class="drawer-stat-value truncate">${docker.containerd_version || 'Unknown'}</div><div class="drawer-stat-sub">runc ${docker.runc_version || 'Unknown'}</div></div>
                 </div>
             </div>
 
-            <!-- Docker Engine & Runtime -->
-            <div class="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3">
-                <h4 class="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5"><i class="fa-brands fa-docker text-indigo-400"></i> Docker Daemon &amp; Containerd Runtime</h4>
-                <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs font-mono">
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Docker Engine</div>
-                        <div class="text-white font-bold mt-0.5">${docker.docker_version || 'Unknown'}</div>
-                        <div class="text-[10px] text-slate-500">API: ${docker.api_version || 'Unknown'}</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Storage Driver</div>
-                        <div class="text-cyan-300 font-bold mt-0.5">${docker.driver || 'overlay2'}</div>
-                        <div class="text-[10px] text-slate-500">Backing root storage</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Cgroup Driver</div>
-                        <div class="text-emerald-300 font-bold mt-0.5">v${docker.cgroup_version || '2'}</div>
-                        <div class="text-[10px] text-slate-500">systemd unified</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">containerd</div>
-                        <div class="text-white font-bold mt-0.5">${docker.containerd_version || 'Unknown'}</div>
-                        <div class="text-[10px] text-slate-500">OCI executor</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">runc</div>
-                        <div class="text-white font-bold mt-0.5">${docker.runc_version || 'Unknown'}</div>
-                        <div class="text-[10px] text-slate-500">Low-level container engine</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Compose Stacks</div>
-                        <div class="text-indigo-300 font-bold mt-0.5">${view.total_stacks || 0} Projects</div>
-                        <div class="text-[10px] text-slate-500">Active project groups</div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Fleet Health Status -->
-            <div class="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3">
-                <h4 class="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5"><i class="fa-solid fa-heart-pulse text-emerald-400"></i> Container Fleet Health</h4>
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Running</div>
-                        <div class="text-emerald-400 font-bold text-base font-mono">${runningCount}</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Unhealthy</div>
-                        <div class="${unhealthyCount > 0 ? 'text-rose-400' : 'text-slate-400'} font-bold text-base font-mono">${unhealthyCount}</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Stopped / Exited</div>
-                        <div class="text-slate-300 font-bold text-base font-mono">${Math.max(0, totalCount - runningCount)}</div>
-                    </div>
-                    <div class="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                        <div class="text-slate-400 text-[11px]">Total Containers</div>
-                        <div class="text-indigo-300 font-bold text-base font-mono">${totalCount}</div>
-                    </div>
+            <div class="drawer-section">
+                <div class="drawer-section-title">Container fleet summary</div>
+                <div class="drawer-grid-4">
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Running</div><div class="drawer-stat-value ok-val">${runningCount}</div></div>
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Unhealthy</div><div class="drawer-stat-value ${unhealthyCount > 0 ? 'crit-val' : 'muted'}">${unhealthyCount}</div></div>
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Stopped / Exited</div><div class="drawer-stat-value">${Math.max(0, totalCount - runningCount)}</div></div>
+                    <div class="drawer-stat-box"><div class="drawer-stat-label">Stacks</div><div class="drawer-stat-value">${view.total_stacks || 0}</div></div>
                 </div>
             </div>
         </div>
     `;
 
     openModal(
-        'System Overview & Docker Daemon Runtime',
-        `${docker.os || 'Linux'} • Kernel ${docker.kernel_version || 'Linux'} • Docker v${docker.docker_version || 'Unknown'}`,
+        'System & Docker Runtime',
+        `${docker.os || 'Linux'} · Kernel ${docker.kernel_version || 'Linux'} · Docker ${docker.docker_version || ''}`,
         content,
-        'fa-sliders text-emerald-400',
+        '',
         () => { fetchStats(true).then(() => openTopCardModal('system')); }
     );
 }
@@ -866,9 +686,16 @@ function dashboardData() {
     const stacks = new Map();
     for (const source of Object.values(latestData.stacks || {})) {
         for (const original of source.containers || []) {
-            const name = stackAssignments.get(original.name) || original.stack || source.name;
-            const c = {...original, stack: name, stack_source: stackAssignments.has(original.name) ? 'manual' : original.stack_source};
-            if (!stacks.has(name)) stacks.set(name, {name, containers: [], total_cpu: 0, total_mem_bytes: 0, total_pids: 0, healthy_count: 0, total_containers: 0});
+            const rawStack = stackAssignments.get(original.name) || original.stack || source.name;
+            const name = capitalize(rawStack);
+            const displayName = capitalize(original.display_name || original.name);
+            const c = {
+                ...original,
+                stack: name,
+                display_name: displayName,
+                stack_source: stackAssignments.has(original.name) ? 'manual' : original.stack_source
+            };
+            if (!stacks.has(name)) stacks.set(name, {name, rawName: source.name || original.stack || rawStack, containers: [], total_cpu: 0, total_mem_bytes: 0, total_pids: 0, healthy_count: 0, total_containers: 0});
             const stack = stacks.get(name);
             stack.containers.push(c);
             stack.total_cpu += c.cpu_perc || 0;
@@ -889,7 +716,7 @@ function dashboardData() {
 function organizeStacks(preselect = '') {
     if (!latestData) return;
     const data = dashboardData();
-    const containers = Object.values(data.stacks).flatMap(s => s.containers).sort((a, b) => a.name.localeCompare(b.name));
+    const containers = Object.values(data.stacks).flatMap(s => s.containers).sort((a, b) => (a.display_name || a.name).localeCompare(b.display_name || b.name));
     const reasons = {label: 'Stack label', compose: 'Compose project', swarm: 'Swarm stack', image: 'Same image', standalone: 'No stack metadata', manual: 'Your choice'};
     openModal('Organize stacks', 'Select containers, then choose an existing stack or create one.', `
         <div class="space-y-3">
@@ -903,22 +730,26 @@ function organizeStacks(preselect = '') {
                 <span id="stackSelection" role="status"></span>
             </div>
             <div id="stackChoices" class="stack-choices border border-slate-800 rounded-xl divide-y divide-slate-800">
-                ${containers.map(c => `<label class="stack-choice flex items-center gap-3 p-3 cursor-pointer hover:bg-slate-800" data-search="${escapeHtml([c.name, c.stack, c.image].join(' ').toLowerCase())}">
+                ${containers.map(c => {
+                    const displayName = capitalize(c.display_name || c.name);
+                    const stackName = capitalize(c.stack);
+                    return `<label class="stack-choice flex items-center gap-3 p-3 cursor-pointer hover:bg-slate-800" data-search="${escapeHtml([displayName, c.name, stackName, c.image].join(' ').toLowerCase())}">
                     <input type="checkbox" value="${escapeHtml(c.name)}" ${c.name === preselect ? 'checked' : ''}>
-                    <span class="min-w-0"><strong class="block text-sm text-white break-all">${escapeHtml(c.name)}</strong>
-                    <span class="block text-xs text-slate-400 break-all">${escapeHtml(c.stack)} · ${reasons[c.stack_source] || 'Automatic'} · ${escapeHtml(c.image)}</span></span>
-                </label>`).join('')}
+                    <span class="min-w-0"><strong class="block text-sm text-white break-all">${escapeHtml(displayName)}</strong>
+                    <span class="block text-xs text-slate-400 break-all">${escapeHtml(stackName)} · ${reasons[c.stack_source] || 'Automatic'} · ${escapeHtml(c.image)}</span></span>
+                </label>`;
+                }).join('')}
             </div>
             <label class="block text-sm text-slate-300">Destination stack
                 <input id="stackDestination" maxlength="120" list="stackNames" class="w-full mt-1 p-2 rounded-lg bg-slate-950 border border-slate-700" placeholder="Choose a stack or type a new name">
-                <datalist id="stackNames">${Object.keys(data.stacks).sort().map(name => `<option value="${escapeHtml(name)}"></option>`).join('')}</datalist>
+                <datalist id="stackNames">${Object.keys(data.stacks).sort().map(name => `<option value="${escapeHtml(capitalize(name))}"></option>`).join('')}</datalist>
             </label>
             <div class="flex flex-wrap gap-2">
                 <button data-action="stack-assign" class="px-3 py-2 text-sm rounded-lg bg-indigo-600 text-white">Move selected</button>
                 <button data-action="stack-reset" class="px-3 py-2 text-sm rounded-lg bg-slate-800 text-slate-300">Use automatic grouping</button>
             </div>
             <p id="stackFeedback" role="status" class="text-xs text-amber-300"></p>
-        </div>`, 'fa-layer-group text-indigo-400', () => organizeStacks());
+        </div>`, 'fa-layer-group text-indigo-400', () => organizeStacks(), false);
     const search = document.getElementById('stackSearch');
     search.addEventListener('input', () => {
         const q = search.value.trim().toLowerCase();
@@ -935,7 +766,7 @@ function updateStackSelection() {
 
 function assignStack(reset = false) {
     const selected = [...document.querySelectorAll('#stackChoices input:checked')];
-    const destination = document.getElementById('stackDestination').value.trim();
+    const destination = capitalize(document.getElementById('stackDestination').value.trim());
     if (!selected.length || (!reset && !destination)) {
         document.getElementById('stackFeedback').textContent = !selected.length ? 'Select at least one container.' : 'Enter a stack name.';
         return;
@@ -955,8 +786,13 @@ function assignStack(reset = false) {
     closeModal();
 }
 
-// Stable list ordering state
+// Stable list ordering and usage graphs state
 const renderedStacks = new Map();
+const openStackUsages = new Set();
+const activeStackCharts = new Map();
+let containerChart = null;
+let activeDrawerContainerName = null;
+let activeDrawerTab = 'usage';
 let currentStackOrder = [];
 let pendingStackOrder = null;
 let lastOrderEvalTime = 0;
@@ -966,7 +802,7 @@ let hasInitialRendered = false;
 function isUserEngaged() {
     const hasExpanded = expandedStacks.size > 0;
     const modalOpen = !document.getElementById('modalOverlay').classList.contains('hidden');
-    const hasOpenUsage = (typeof openStackUsages !== 'undefined' && openStackUsages.size > 0);
+    const hasOpenUsage = openStackUsages.size > 0;
     return hasExpanded || modalOpen || hasOpenUsage || isPointerOverList;
 }
 
@@ -985,7 +821,7 @@ function checkAutoResort() {
 
 function hysteresisSort(items, prevKeyOrder, sortBy) {
     if (sortBy === 'name') {
-        return [...items].sort((a, b) => a.name.localeCompare(b.name));
+        return [...items].sort((a, b) => (a.display_name || a.name).localeCompare(b.display_name || b.name));
     }
     const getVal = item => {
         if (sortBy === 'cpu') return item.total_cpu ?? item.cpu_perc ?? 0;
@@ -1003,7 +839,7 @@ function hysteresisSort(items, prevKeyOrder, sortBy) {
         if (hasA && hasB) return prevIndexMap.get(a.key) - prevIndexMap.get(b.key);
         if (hasA) return -1;
         if (hasB) return 1;
-        return getVal(b) - getVal(a) || a.name.localeCompare(b.name);
+        return getVal(b) - getVal(a) || (a.display_name || a.name).localeCompare(b.display_name || b.name);
     });
 
     let changed = true;
@@ -1172,6 +1008,19 @@ function createContainerNode(name) {
 
     row.append(nameCol, cpuMetric, memMetric, actionsCol, trigger);
 
+    row.addEventListener('pointerenter', () => {
+        const parentStack = row.closest('.stack-group')?.dataset?.stackKey;
+        if (parentStack && activeStackCharts.has(parentStack)) {
+            activeStackCharts.get(parentStack).setHighlight(name);
+        }
+    });
+    row.addEventListener('pointerleave', () => {
+        const parentStack = row.closest('.stack-group')?.dataset?.stackKey;
+        if (parentStack && activeStackCharts.has(parentStack)) {
+            activeStackCharts.get(parentStack).setHighlight(null);
+        }
+    });
+
     return {
         row,
         dot,
@@ -1199,8 +1048,10 @@ function patchStackNode(node, stack, isExpanded, maxCpu, maxMemBytes, cpus, host
 
     node.row.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
     node.dot.className = `state-dot ${state}`;
-    if (node.title.textContent !== stack.name) node.title.textContent = stack.name;
-    const countText = `${stack.displayContainers.length} containers`;
+    const stackTitle = capitalize(stack.name);
+    if (node.title.textContent !== stackTitle) node.title.textContent = stackTitle;
+    const countVal = stack.displayContainers.length;
+    const countText = `${countVal} ${countVal === 1 ? 'container' : 'containers'}`;
     if (node.count.textContent !== countText) node.count.textContent = countText;
 
     const cpuText = `${stack.total_cpu.toFixed(1)}%`;
@@ -1208,16 +1059,101 @@ function patchStackNode(node, stack, isExpanded, maxCpu, maxMemBytes, cpus, host
     const cpuHostText = Number.isFinite(hostCpuPct) ? ` (${hostCpuPct.toFixed(1)}% of host)` : '';
     node.cpuMetric.title = `${cpuText}${cpuHostText}`;
     node.cpuBar.style.width = `${Math.max(0, Math.min(100, cpuBarWidth))}%`;
-    node.cpuBar.className = hostCpuPct > 25 ? 'warning' : '';
+    node.cpuBar.className = hostCpuPct > 25 ? 'warning' : 'bar-cpu';
 
-    const memText = formatBytesNoDec(stack.total_mem_bytes);
+    const memText = formatMemBytes(stack.total_mem_bytes);
     if (node.memVal.textContent !== memText) node.memVal.textContent = memText;
     const memHostText = Number.isFinite(hostMemPct) ? ` (${hostMemPct.toFixed(1)}% of host)` : '';
     node.memMetric.title = `${memText}${memHostText}`;
     node.memBar.style.width = `${Math.max(0, Math.min(100, memBarWidth))}%`;
-    node.memBar.className = hostMemPct > 25 ? 'warning' : '';
+    node.memBar.className = hostMemPct > 25 ? 'warning' : 'bar-mem';
 
     node.containersWrap.hidden = !isExpanded;
+
+    // Stack Usage button in actionsCol when expanded
+    let usageBtn = node.actionsCol.querySelector('.stack-btn-usage');
+    if (isExpanded) {
+        if (!usageBtn) {
+            usageBtn = document.createElement('button');
+            usageBtn.className = 'stack-btn-usage';
+            usageBtn.dataset.action = 'stack-usage';
+            usageBtn.dataset.value = stack.name;
+            usageBtn.innerHTML = '<i class="fa-solid fa-chart-area"></i> Usage';
+            node.actionsCol.appendChild(usageBtn);
+        }
+        usageBtn.setAttribute('aria-pressed', openStackUsages.has(stack.name) ? 'true' : 'false');
+        const activeChart = activeStackCharts.get(stack.name);
+        if (activeChart) {
+            activeChart.options.containers = stack.displayContainers.map(c => c.name);
+        }
+    } else {
+        if (usageBtn) usageBtn.remove();
+        if (openStackUsages.has(stack.name)) {
+            openStackUsages.delete(stack.name);
+            activeStackCharts.get(stack.name)?.destroy();
+            activeStackCharts.delete(stack.name);
+            node.usagePanel.hidden = true;
+            node.usagePanel.innerHTML = '';
+        }
+    }
+}
+
+function toggleStackUsage(stackName) {
+    const node = renderedStacks.get(stackName);
+    if (!node) return;
+    if (openStackUsages.has(stackName)) {
+        openStackUsages.delete(stackName);
+        activeStackCharts.get(stackName)?.destroy();
+        activeStackCharts.delete(stackName);
+        node.usagePanel.hidden = true;
+        node.usagePanel.innerHTML = '';
+        const btn = node.actionsCol.querySelector('.stack-btn-usage');
+        if (btn) btn.setAttribute('aria-pressed', 'false');
+    } else {
+        openStackUsages.add(stackName);
+        node.usagePanel.hidden = false;
+        node.usagePanel.innerHTML = `
+            <section class="history-panel stack-history-panel" aria-label="${escapeHtml(stackName)} resource history">
+                <div class="chart-heading">
+                    <span>${escapeHtml(stackName)} stack activity <span class="chart-legend">CPU <span class="muted">/ RAM (stacked)</span></span></span>
+                    <div class="segmented chart-ranges" aria-label="History range">
+                        <button type="button" data-range="300" aria-pressed="true">5m</button>
+                        <button type="button" data-range="900" aria-pressed="false">15m</button>
+                        <button type="button" data-range="3600" aria-pressed="false">1h</button>
+                        <button type="button" data-range="86400" aria-pressed="false">24h</button>
+                        <button type="button" data-range="604800" aria-pressed="false">7d</button>
+                    </div>
+                </div>
+                <div class="chart-wrap">
+                    <canvas role="img" aria-label="${escapeHtml(stackName)} resource history"></canvas>
+                    <div class="history-tooltip" hidden></div>
+                </div>
+                <div class="chart-footer">
+                    <span class="stack-history-status">Collecting samples…</span>
+                    <span>Per-container stacked area</span>
+                </div>
+            </section>
+        `;
+        const canvas = node.usagePanel.querySelector('canvas');
+        const tooltip = node.usagePanel.querySelector('.history-tooltip');
+        const status = node.usagePanel.querySelector('.stack-history-status');
+        const view = dashboardData();
+        const stackObj = view?.stacks?.[stackName];
+        const containerNames = stackObj?.containers?.map(c => c.name) || [];
+        const rawStackName = stackObj?.rawName || stackName;
+        const chart = new HistoryChart(canvas, tooltip, status, {
+            type: 'stack',
+            name: stackName,
+            rawName: rawStackName,
+            containers: containerNames,
+            panel: node.usagePanel
+        });
+        activeStackCharts.set(stackName, chart);
+        chart.start();
+        const btn = node.actionsCol.querySelector('.stack-btn-usage');
+        if (btn) btn.setAttribute('aria-pressed', 'true');
+    }
+    updateOrderPausedPill();
 }
 
 function patchContainerNode(node, container, maxCpu, maxMemBytes, cpus, hostMemTotal) {
@@ -1228,7 +1164,7 @@ function patchContainerNode(node, container, maxCpu, maxMemBytes, cpus, hostMemT
     const cHostMemPct = (container.mem_used_bytes / hostMemTotal) * 100;
 
     node.dot.className = `state-dot ${state}`;
-    const displayName = container.display_name || container.name;
+    const displayName = capitalize(container.display_name || container.name);
     if (node.title.textContent !== displayName) node.title.textContent = displayName;
     const stateText = isStopped(container) ? 'stopped' : (container.health || container.state || '');
     if (node.stateLabel.textContent !== stateText) node.stateLabel.textContent = stateText;
@@ -1238,19 +1174,19 @@ function patchContainerNode(node, container, maxCpu, maxMemBytes, cpus, hostMemT
     const cpuHostText = Number.isFinite(cHostCpuPct) ? ` (${cHostCpuPct.toFixed(1)}% of host)` : '';
     node.cpuMetric.title = `${cpuText}${cpuHostText}`;
     node.cpuBar.style.width = `${Math.max(0, Math.min(100, cCpuBarWidth))}%`;
-    node.cpuBar.className = cHostCpuPct > 25 ? 'warning' : '';
+    node.cpuBar.className = cHostCpuPct > 25 ? 'warning' : 'bar-cpu';
 
     const memText = container.mem_used_formatted || '0 B';
     if (node.memVal.textContent !== memText) node.memVal.textContent = memText;
     const memHostText = Number.isFinite(cHostMemPct) ? ` (${cHostMemPct.toFixed(1)}% of host)` : '';
     node.memMetric.title = `${memText}${memHostText}`;
     node.memBar.style.width = `${Math.max(0, Math.min(100, cMemBarWidth))}%`;
-    node.memBar.className = cHostMemPct > 25 ? 'warning' : '';
+    node.memBar.className = cHostMemPct > 25 ? 'warning' : 'bar-mem';
 
     let extraHtml = '';
     if (container.gpu_stats_available) {
         const gpuPct = container.gpu_perc == null ? 'Unavailable' : `${container.gpu_perc.toFixed(1)}%`;
-        const vram = container.gpu_memory_bytes == null ? 'Unavailable' : formatBytesNoDec(container.gpu_memory_bytes);
+        const vram = container.gpu_memory_bytes == null ? 'Unavailable' : formatMemBytes(container.gpu_memory_bytes);
         extraHtml += `<span class="container-gpu-meta">GPU ${escapeHtml(gpuPct)} · VRAM ${escapeHtml(vram)}</span>`;
     }
     if (container.ports) {
@@ -1532,7 +1468,7 @@ function renderContainerRow(container, maxCpu, maxMemBytes) {
     return `<div class="container-row" role="button" tabindex="0" data-action="inspect" data-value="${escapeHtml(c.name)}">
         <div class="container-col-name">
             <span class="state-dot ${needsAttention(container) ? 'warning' : isRunning(container) ? '' : 'inactive'}"></span>
-            <strong class="container-title">${escapeHtml(c.display_name || c.name)}</strong>
+            <strong class="container-title">${escapeHtml(capitalize(c.display_name || c.name))}</strong>
             <span class="container-state-label">${escapeHtml(isStopped(container) ? 'stopped' : (c.health || c.state || ''))}</span>
         </div>
         ${rowMetric(`${c.cpu_perc.toFixed(1)}%`, cCpuBarWidth, cHostCpuPct, cHostCpuPct > 25)}
@@ -1542,11 +1478,41 @@ function renderContainerRow(container, maxCpu, maxMemBytes) {
     </div>`;
 }
 
-async function inspectContainer(name) {
+function switchDrawerTab(tabName) {
+    activeDrawerTab = tabName;
+    document.querySelectorAll('.drawer-tab-btn').forEach(btn => {
+        btn.setAttribute('aria-selected', btn.dataset.drawerTab === tabName ? 'true' : 'false');
+    });
+    const usagePane = document.getElementById('drawerTabUsage');
+    const detailsPane = document.getElementById('drawerTabDetails');
+    const logsPane = document.getElementById('drawerTabLogs');
+    if (usagePane) usagePane.hidden = (tabName !== 'usage');
+    if (detailsPane) detailsPane.hidden = (tabName !== 'details');
+    if (logsPane) logsPane.hidden = (tabName !== 'logs');
+
+    if (tabName === 'usage') {
+        containerChart?.start();
+        stopLogs();
+    } else if (tabName === 'logs') {
+        containerChart?.stop();
+        if (logState) refreshLogs();
+    } else {
+        containerChart?.stop();
+        stopLogs();
+    }
+}
+
+async function inspectContainer(name, initialTab = 'usage', initialRange = 300) {
+    const validRanges = [300, 900, 3600, 86400, 604800];
+    const startRange = validRanges.includes(Number(initialRange)) ? Number(initialRange) : 300;
     const c = findContainer(name);
-    const displayName = c ? (c.display_name || c.name) : name;
+    const rawName = c ? c.name : name;
+    activeDrawerContainerName = rawName;
+    activeDrawerTab = initialTab;
+    const displayName = capitalize(c ? (c.display_name || c.name) : name);
     const title = displayName;
-    const subtitle = c ? `${c.stack} · ${isStopped(c) ? 'Stopped' : (c.health || c.state || 'Running')}` : 'Container details';
+    const stackName = capitalize(c ? c.stack : '');
+    const subtitle = c ? `${stackName} · ${isStopped(c) ? 'Stopped' : (c.health || c.state || 'Running')}` : 'Container details';
 
     const formattedImage = c ? formatImageName(c.image) : '—';
     const portsHtml = c ? renderPortChips(c.ports) : '<span class="muted text-xs">No ports published</span>';
@@ -1556,7 +1522,27 @@ async function inspectContainer(name) {
     const ramStr = c ? (c.mem_used_formatted || '0 B') : '—';
 
     const initialContent = `
-        <div class="space-y-3">
+        <div id="drawerTabUsage" class="space-y-4"${initialTab !== 'usage' ? ' hidden' : ''}>
+            <section class="history-panel container-history-panel" aria-label="Container resource history">
+                <div class="chart-heading">
+                    <span>Container activity <span class="chart-legend">CPU <span class="muted">/ RAM</span></span></span>
+                    <div class="segmented chart-ranges" aria-label="History range">
+                        <button type="button" data-range="300" aria-pressed="${startRange === 300}">5m</button>
+                        <button type="button" data-range="900" aria-pressed="${startRange === 900}">15m</button>
+                        <button type="button" data-range="3600" aria-pressed="${startRange === 3600}">1h</button>
+                        <button type="button" data-range="86400" aria-pressed="${startRange === 86400}">24h</button>
+                        <button type="button" data-range="604800" aria-pressed="${startRange === 604800}">7d</button>
+                    </div>
+                </div>
+                <div class="chart-wrap">
+                    <canvas id="containerHistory" role="img" aria-label="Container resource history"></canvas>
+                    <div id="containerHistoryTooltip" class="history-tooltip" hidden></div>
+                </div>
+                <div class="chart-footer">
+                    <span id="containerHistoryStatus">Collecting samples…</span>
+                    <span id="containerHistoryMeta">Auto-scaled CPU / Slim RAM</span>
+                </div>
+            </section>
             <div class="drawer-section">
                 <div class="flex items-center justify-between mb-3">
                     <span class="drawer-section-title"><i class="fa-solid fa-gauge-high text-indigo-400"></i> Status &amp; Performance</span>
@@ -1592,6 +1578,16 @@ async function inspectContainer(name) {
                     <button data-action="copy" data-value="${escapeHtml(formattedImage)}" class="text-xs px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700/60 shrink-0">Copy</button>
                 </div>
             </div>
+        </div>
+
+        <div id="drawerTabDetails" class="space-y-3"${initialTab !== 'details' ? ' hidden' : ''}>
+            <div class="drawer-section">
+                <div class="drawer-section-title"><i class="fa-solid fa-box text-purple-400"></i> Image</div>
+                <div class="flex items-center justify-between gap-2 p-2 bg-slate-950 rounded-lg border border-slate-800">
+                    <code class="text-xs font-mono text-purple-300 break-all select-all">${escapeHtml(formattedImage)}</code>
+                    <button data-action="copy" data-value="${escapeHtml(formattedImage)}" class="text-xs px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700/60 shrink-0">Copy</button>
+                </div>
+            </div>
 
             <div class="drawer-section">
                 <div class="drawer-section-title"><i class="fa-solid fa-network-wired text-cyan-400"></i> Published Ports</div>
@@ -1616,9 +1612,53 @@ async function inspectContainer(name) {
                 </div>
             </div>
         </div>
+
+        <div id="drawerTabLogs" class="space-y-3"${initialTab !== 'logs' ? ' hidden' : ''}>
+            <div class="flex flex-wrap gap-2 mb-3">
+                <input id="logSearch" type="search" placeholder="Search log lines" aria-label="Search log lines" class="bg-slate-950 border border-slate-700 rounded px-3 py-1 text-sm">
+                <button data-action="log-pause" id="logPause" class="text-xs px-3 py-1 rounded bg-slate-800">Pause</button>
+                <label class="text-xs flex items-center gap-1"><input id="logTimestamps" type="checkbox" checked> Timestamps</label>
+                <button data-action="copy-logs" class="text-xs px-3 py-1 rounded bg-slate-800">Copy</button>
+                <button data-action="log-download" class="text-xs px-3 py-1 rounded bg-slate-800">Download</button>
+                <span id="logStatus" class="text-xs text-slate-400" role="status">Loading…</span>
+            </div>
+            <pre id="logText" class="bg-slate-950 p-4 rounded-xl border border-slate-800 text-slate-300 font-mono text-xs whitespace-pre-wrap break-all max-h-[55vh] overflow-y-auto select-text"></pre>
+        </div>
     `;
 
-    openModal(title, subtitle, initialContent, 'fa-cube text-indigo-400', () => inspectContainer(name));
+    openModal(title, subtitle, initialContent, 'fa-cube text-indigo-400', () => inspectContainer(name, activeDrawerTab, containerChart?.range || startRange));
+
+    const tabsBar = document.getElementById('drawerTabs');
+    if (tabsBar) {
+        tabsBar.hidden = false;
+        tabsBar.classList.remove('hidden');
+        tabsBar.querySelectorAll('.drawer-tab-btn').forEach(btn => {
+            btn.setAttribute('aria-selected', btn.dataset.drawerTab === initialTab ? 'true' : 'false');
+        });
+    }
+
+    const canvas = document.getElementById('containerHistory');
+    const tooltip = document.getElementById('containerHistoryTooltip');
+    const status = document.getElementById('containerHistoryStatus');
+    const containerPanel = document.getElementById('drawerTabUsage');
+    if (canvas && tooltip && status) {
+        containerChart = new HistoryChart(canvas, tooltip, status, {
+            type: 'container',
+            name: rawName,
+            range: startRange,
+            panel: containerPanel
+        });
+    }
+
+    logState = { name: rawName, paused: false, text: '' };
+    document.getElementById('logSearch')?.addEventListener('input', renderLogs);
+    document.getElementById('logTimestamps')?.addEventListener('change', () => refreshLogs());
+
+    if (initialTab === 'usage') {
+        containerChart?.start();
+    } else if (initialTab === 'logs') {
+        refreshLogs();
+    }
 
     const generation = modalGeneration;
     try {
@@ -1678,20 +1718,7 @@ let logAbort = null;
 let logGeneration = 0;
 let logState = null;
 async function viewLogs(name) {
-    openModal(`Container Logs: ${name}`, 'Latest 100 lines · bounded to 1 MiB · may contain application secrets',
-        `<div class="flex flex-wrap gap-2 mb-3">
-            <input id="logSearch" type="search" placeholder="Search log lines" aria-label="Search log lines" class="bg-slate-950 border border-slate-700 rounded px-3 py-1 text-sm">
-            <button data-action="log-pause" id="logPause" class="text-xs px-3 py-1 rounded bg-slate-800">Pause</button>
-            <label class="text-xs flex items-center gap-1"><input id="logTimestamps" type="checkbox" checked> Timestamps</label>
-            <button data-action="copy-logs" class="text-xs px-3 py-1 rounded bg-slate-800">Copy</button>
-            <button data-action="log-download" class="text-xs px-3 py-1 rounded bg-slate-800">Download</button>
-            <span id="logStatus" class="text-xs text-slate-400" role="status">Loading…</span>
-        </div><pre id="logText" class="bg-slate-950 p-4 rounded-xl border border-slate-800 text-slate-300 font-mono text-xs whitespace-pre-wrap break-all max-h-[55vh] overflow-y-auto select-text"></pre>`,
-        'fa-terminal text-cyan-400', () => refreshLogs());
-    logState = {name, paused: false, text: ''};
-    document.getElementById('logSearch').addEventListener('input', renderLogs);
-    document.getElementById('logTimestamps').addEventListener('change', () => refreshLogs());
-    await refreshLogs();
+    return inspectContainer(name, 'logs');
 }
 function renderLogs() {
     if (!logState || !document.getElementById('logText')) return;
@@ -1739,27 +1766,613 @@ function downloadLogs() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function openModal(title, subtitle, content, iconClass, onRefresh) {
+function inspectStackHistory(stackName, initialRange = 86400) {
+    const validRanges = [300, 900, 3600, 86400, 604800];
+    const startRange = validRanges.includes(Number(initialRange)) ? Number(initialRange) : 86400;
+    const view = dashboardData();
+    const stackObj = view?.stacks?.[stackName] || Object.values(view?.stacks || {}).find(s => s.name.toLowerCase() === String(stackName).toLowerCase());
+    const containerNames = stackObj?.containers?.map(c => c.name) || [];
+    const rawStackName = stackObj?.rawName || stackName;
+
+    const content = `
+        <div id="stackModalPanel" class="drawer-stack">
+            <section class="history-panel stack-history-panel" aria-label="${escapeHtml(stackName)} resource history">
+                <div class="chart-heading">
+                    <span>${escapeHtml(capitalize(stackName))} activity <span class="chart-legend">CPU <span class="muted">/ RAM (stacked)</span></span></span>
+                    <div class="segmented chart-ranges" aria-label="History range">
+                        <button type="button" data-range="300" aria-pressed="${startRange === 300}">5m</button>
+                        <button type="button" data-range="900" aria-pressed="${startRange === 900}">15m</button>
+                        <button type="button" data-range="3600" aria-pressed="${startRange === 3600}">1h</button>
+                        <button type="button" data-range="86400" aria-pressed="${startRange === 86400}">24h</button>
+                        <button type="button" data-range="604800" aria-pressed="${startRange === 604800}">7d</button>
+                    </div>
+                </div>
+                <div class="chart-wrap">
+                    <canvas id="stackModalCanvas" role="img" aria-label="${escapeHtml(stackName)} resource history"></canvas>
+                    <div id="stackModalTooltip" class="history-tooltip" hidden></div>
+                </div>
+                <div class="chart-footer">
+                    <span id="stackModalStatus">Collecting samples…</span>
+                    <span>Per-container stacked area</span>
+                </div>
+            </section>
+            ${containerNames.length ? `
+            <div class="drawer-section">
+                <div class="drawer-section-title">Containers in stack (${containerNames.length})</div>
+                <div class="drawer-flags-wrap">
+                    ${containerNames.map(cn => `<button type="button" class="drawer-mini-btn" data-action="inspect" data-value="${escapeHtml(cn)}">${escapeHtml(capitalize(cn))}</button>`).join('')}
+                </div>
+            </div>` : ''}
+        </div>
+    `;
+    openModal(
+        capitalize(stackName),
+        `${containerNames.length ? containerNames.length + (containerNames.length === 1 ? ' container' : ' containers') : 'Stack'} · Historical resource trend`,
+        content,
+        '',
+        () => inspectStackHistory(stackName, containerChart?.range || startRange)
+    );
+    const canvas = document.getElementById('stackModalCanvas');
+    const tooltip = document.getElementById('stackModalTooltip');
+    const status = document.getElementById('stackModalStatus');
+    const panel = document.getElementById('stackModalPanel');
+    if (canvas && tooltip && status) {
+        containerChart = new HistoryChart(canvas, tooltip, status, {
+            type: 'stack',
+            name: stackName,
+            rawName: rawStackName,
+            containers: containerNames,
+            range: startRange,
+            panel
+        });
+        containerChart.start();
+    }
+}
+
+function openModal(title, subtitle, content, iconClass, onRefresh, showReload = true) {
+    containerChart?.destroy();
+    containerChart = null;
     stopLogs();
     modalGeneration++;
+    const tabs = document.getElementById('drawerTabs');
+    if (tabs) {
+        tabs.hidden = true;
+        tabs.classList.add('hidden');
+    }
     if (document.getElementById('modalOverlay').classList.contains('hidden')) modalPreviousFocus = document.activeElement;
     document.getElementById('modalTitle').textContent = title;
     document.getElementById('modalSubtitle').textContent = subtitle;
     document.getElementById('modalContent').innerHTML = content;
     document.getElementById('modalIcon').className = `w-10 h-10 rounded-xl bg-indigo-500/20 flex items-center justify-center shrink-0 ${iconClass}`;
-    document.getElementById('modalActionBtn').onclick = onRefresh;
+    const actionBtn = document.getElementById('modalActionBtn');
+    if (actionBtn) {
+        actionBtn.hidden = !showReload;
+        actionBtn.onclick = showReload ? onRefresh : null;
+    }
     document.getElementById('modalOverlay').classList.remove('hidden');
     document.querySelector('[data-action=close]').focus();
 }
 
 function closeModal() {
+    containerChart?.destroy();
+    containerChart = null;
     stopLogs();
+    const tabs = document.getElementById('drawerTabs');
+    if (tabs) {
+        tabs.hidden = true;
+        tabs.classList.add('hidden');
+    }
     modalGeneration++;
     modalPreviousFocus?.focus();
     document.getElementById('modalOverlay').classList.add('hidden');
     document.getElementById('modalContent').innerHTML = '';
     checkAutoResort();
 }
+
+let activeMainView = 'live';
+let historyTimelineChart = null;
+let historyFetchSeq = 0;
+
+let statsModalState = {
+    groupBy: 'stack',
+    range: 86400,
+    sort: 'cpu',
+    query: '',
+    data: null,
+    loading: false,
+    expandedLogs: new Set(),
+    logTimers: new Map(),
+    logAborts: new Map()
+};
+
+function switchMainView(viewName) {
+    const target = viewName === 'history' ? 'history' : 'live';
+    activeMainView = target;
+    const liveEl = document.getElementById('liveView');
+    const histEl = document.getElementById('historyView');
+    const navLive = document.getElementById('navLive');
+    const navHist = document.getElementById('navHistory');
+    if (liveEl) liveEl.hidden = target !== 'live';
+    if (histEl) histEl.hidden = target !== 'history';
+    if (navLive) navLive.setAttribute('aria-pressed', target === 'live' ? 'true' : 'false');
+    if (navHist) navHist.setAttribute('aria-pressed', target === 'history' ? 'true' : 'false');
+
+    if (target === 'history') {
+        historyChart?.stop();
+        fetchAndRenderStats();
+    } else {
+        stopAllInlineLogs();
+        historyTimelineChart?.destroy();
+        historyTimelineChart = null;
+        if (autoRefresh) historyChart?.start();
+        else historyChart?.draw(1);
+    }
+}
+
+function stopAllInlineLogs() {
+    for (const timer of statsModalState.logTimers.values()) {
+        clearTimeout(timer);
+    }
+    statsModalState.logTimers.clear();
+    for (const abort of statsModalState.logAborts.values()) {
+        abort.abort();
+    }
+    statsModalState.logAborts.clear();
+}
+
+function stopInlineLogs(name) {
+    if (statsModalState.logTimers.has(name)) {
+        clearTimeout(statsModalState.logTimers.get(name));
+        statsModalState.logTimers.delete(name);
+    }
+    if (statsModalState.logAborts.has(name)) {
+        statsModalState.logAborts.get(name).abort();
+        statsModalState.logAborts.delete(name);
+    }
+}
+
+async function refreshInlineLogs(name) {
+    if (!statsModalState.expandedLogs.has(name) || document.hidden) return;
+    stopInlineLogs(name);
+    const abort = new AbortController();
+    statsModalState.logAborts.set(name, abort);
+    const safeId = name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const pre = document.getElementById(`statsLogText-${safeId}`);
+    const status = document.getElementById(`statsLogStatus-${safeId}`);
+    const tsInput = document.getElementById(`statsLogTs-${safeId}`);
+    const timestamps = tsInput && tsInput.checked ? 1 : 0;
+
+    try {
+        const res = await fetch(`/api/logs?name=${encodeURIComponent(name)}&tail=100&timestamps=${timestamps}`, { signal: abort.signal });
+        if (!res.ok) throw new Error('Logs unavailable');
+        const text = await res.text();
+        if (!statsModalState.expandedLogs.has(name)) return;
+        if (pre) {
+            const searchInput = document.getElementById(`statsLogSearch-${safeId}`);
+            const query = searchInput ? searchInput.value.toLowerCase() : '';
+            const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+            pre.textContent = text.split('\n').filter(line => !query || line.toLowerCase().includes(query)).join('\n') || 'No matching log lines';
+            if (follow) pre.scrollTop = pre.scrollHeight;
+        }
+        if (status) status.textContent = 'Updated ' + new Date().toLocaleTimeString();
+    } catch (err) {
+        if (err.name !== 'AbortError' && status) status.textContent = 'Logs unavailable';
+    } finally {
+        if (statsModalState.expandedLogs.has(name) && !document.hidden) {
+            const timer = setTimeout(() => refreshInlineLogs(name), 3000);
+            statsModalState.logTimers.set(name, timer);
+        }
+    }
+}
+
+function toggleInlineLogs(name) {
+    const safeId = name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const container = document.getElementById(`statsLogs-${safeId}`);
+    if (!container) return;
+
+    if (statsModalState.expandedLogs.has(name)) {
+        statsModalState.expandedLogs.delete(name);
+        stopInlineLogs(name);
+        container.classList.add('hidden');
+        const btn = document.querySelector(`[data-stats-action="toggle-logs"][data-container="${CSS.escape(name)}"]`);
+        if (btn) btn.innerHTML = '<i class="fa-solid fa-terminal text-cyan-400"></i> Logs';
+    } else {
+        statsModalState.expandedLogs.add(name);
+        container.classList.remove('hidden');
+        const btn = document.querySelector(`[data-stats-action="toggle-logs"][data-container="${CSS.escape(name)}"]`);
+        if (btn) btn.innerHTML = '<i class="fa-solid fa-chevron-up text-cyan-400"></i> Hide logs';
+
+        const searchInput = document.getElementById(`statsLogSearch-${safeId}`);
+        if (searchInput && !searchInput.dataset.bound) {
+            searchInput.dataset.bound = 'true';
+            searchInput.addEventListener('input', () => refreshInlineLogs(name));
+        }
+        const tsInput = document.getElementById(`statsLogTs-${safeId}`);
+        if (tsInput && !tsInput.dataset.bound) {
+            tsInput.dataset.bound = 'true';
+            tsInput.addEventListener('change', () => refreshInlineLogs(name));
+        }
+        refreshInlineLogs(name);
+    }
+}
+
+function renderStatsView() {
+    const contentEl = document.getElementById('historyViewContent');
+    if (!contentEl) return;
+    const data = statsModalState.data;
+    if (!data) return;
+
+    const groups = [
+        { id: 'stack', label: 'By Stack' },
+        { id: 'container', label: 'By Container' }
+    ];
+    const ranges = [
+        { sec: 3600, label: '1h' },
+        { sec: 86400, label: '24h' },
+        { sec: 604800, label: '7d' },
+        { sec: 2592000, label: '30d' },
+        { sec: 0, label: 'All' }
+    ];
+    const sorts = [
+        { id: 'cpu', label: 'CPU' },
+        { id: 'mem', label: 'RAM' },
+        { id: 'gpu', label: 'GPU' },
+        { id: 'combined', label: 'Combined' }
+    ];
+
+    const currentGroup = statsModalState.groupBy;
+    const currentRange = statsModalState.range;
+    const currentSort = statsModalState.sort;
+    const allItems = data.items || data.containers || [];
+    const hasAnyGpu = Boolean(data.has_gpu || allItems.some(x => x.has_gpu));
+    const query = (statsModalState.query || '').trim().toLowerCase();
+    const filtered = allItems.filter(c => {
+        if (!query) return true;
+        return (c.name || '').toLowerCase().includes(query) ||
+               (c.stack || '').toLowerCase().includes(query) ||
+               (c.service || '').toLowerCase().includes(query) ||
+               (c.containers || []).some(n => n.toLowerCase().includes(query));
+    });
+
+    const topCpu = allItems.length ? [...allItems].sort((a, b) => b.avg_cpu - a.avg_cpu)[0] : null;
+    const topMem = allItems.length ? [...allItems].sort((a, b) => b.avg_mem_bytes - a.avg_mem_bytes)[0] : null;
+    const topGpu = allItems.filter(x => x.avg_gpu != null).sort((a, b) => (b.avg_gpu || 0) - (a.avg_gpu || 0))[0] || null;
+    const topPeak = allItems.length ? [...allItems].sort((a, b) => b.max_cpu - a.max_cpu)[0] : null;
+
+    const maxAvgCpu = Math.max(100, ...allItems.map(x => x.avg_cpu || 0));
+    const maxAvgMem = Math.max(1, ...allItems.map(x => x.avg_mem_bytes || 0));
+    const noun = currentGroup === 'stack' ? 'stacks' : 'containers';
+
+    let html = `
+    <div class="stats-view">
+        <div class="stats-ctrl-bar">
+            <div class="stats-ctrl-left">
+                <div class="segmented" role="group" aria-label="Group by">
+                    ${groups.map(g => `
+                        <button type="button" class="qf-btn" data-stats-group="${g.id}" aria-pressed="${currentGroup === g.id ? 'true' : 'false'}">${g.label}</button>
+                    `).join('')}
+                </div>
+                <div class="segmented" role="group" aria-label="Time range">
+                    ${ranges.map(r => `
+                        <button type="button" class="qf-btn" data-stats-range="${r.sec}" aria-pressed="${currentRange === r.sec ? 'true' : 'false'}">${r.label}</button>
+                    `).join('')}
+                </div>
+                <div class="segmented" role="group" aria-label="Sort metric">
+                    ${sorts.map(s => `
+                        <button type="button" class="qf-btn" data-stats-sort="${s.id}" aria-pressed="${currentSort === s.id ? 'true' : 'false'}">${s.label}</button>
+                    `).join('')}
+                </div>
+            </div>
+            <input type="search" id="statsSearchInput" placeholder="Filter ${noun}…" aria-label="Filter ${noun}" class="stats-search-input" value="${escapeHtml(statsModalState.query)}">
+        </div>
+
+        <div class="stats-kpi-grid">
+            <div class="stats-kpi-card kpi-cpu">
+                <span class="stats-kpi-label">Top CPU (${escapeHtml(data.range_label || '')})</span>
+                <span class="stats-kpi-value">${topCpu ? escapeHtml(capitalize(topCpu.name)) : '—'}</span>
+                <span class="stats-kpi-sub">${topCpu ? `Avg ${topCpu.avg_cpu}% · Peak ${topCpu.max_cpu}%` : 'No data'}</span>
+            </div>
+            <div class="stats-kpi-card kpi-ram">
+                <span class="stats-kpi-label">Top RAM (${escapeHtml(data.range_label || '')})</span>
+                <span class="stats-kpi-value">${topMem ? escapeHtml(capitalize(topMem.name)) : '—'}</span>
+                <span class="stats-kpi-sub">${topMem ? `Avg ${escapeHtml(topMem.avg_mem_formatted)} · Peak ${escapeHtml(topMem.max_mem_formatted)}` : 'No data'}</span>
+            </div>
+            ${topGpu ? `
+            <div class="stats-kpi-card kpi-gpu">
+                <span class="stats-kpi-label">Top GPU (${escapeHtml(data.range_label || '')})</span>
+                <span class="stats-kpi-value">${escapeHtml(capitalize(topGpu.name))}</span>
+                <span class="stats-kpi-sub">Avg ${topGpu.avg_gpu}% · Peak ${topGpu.max_gpu ?? topGpu.avg_gpu}% · VRAM ${escapeHtml(topGpu.max_vram_formatted || topGpu.avg_vram_formatted || '—')}</span>
+            </div>` : `
+            <div class="stats-kpi-card kpi-peak">
+                <span class="stats-kpi-label">Highest CPU Spike</span>
+                <span class="stats-kpi-value">${topPeak ? escapeHtml(capitalize(topPeak.name)) : '—'}</span>
+                <span class="stats-kpi-sub">${topPeak ? `Peak ${topPeak.max_cpu}% · ${allItems.length} ${noun} tracked` : `${allItems.length} ${noun} tracked`}</span>
+            </div>`}
+        </div>
+
+        <section class="history-panel history-ws-chart" aria-label="Host timeline for selected period">
+            <div class="chart-heading">
+                <span class="chart-title">Host timeline <span class="chart-legend"><span class="legend-cpu">CPU</span> <span class="muted">/</span> <span class="legend-ram">RAM</span>${hasAnyGpu ? ' <span class="muted">/</span> <span class="legend-gpu">GPU</span>' : ''}</span></span>
+                <span class="muted">${escapeHtml(data.range_label || 'Selected period')}</span>
+            </div>
+            <div class="chart-wrap"><canvas id="historyTimelineCanvas" role="img" aria-label="Historical host CPU, RAM, and GPU usage"></canvas><div id="historyTimelineTooltip" class="history-tooltip" hidden></div></div>
+            <div class="chart-footer"><span id="historyTimelineStatus">Loading historical trend…</span><span>${allItems.length} ${noun} recorded</span></div>
+        </section>
+
+        <div class="stats-list">
+    `;
+
+    if (!filtered.length) {
+        html += `
+            <div class="stats-empty">
+                <p>No ${noun} found for the selected timeframe or search query.</p>
+                <p class="muted">Select a different time range or clear the filter.</p>
+            </div>
+        `;
+    } else {
+        filtered.forEach((c, index) => {
+            const rank = index + 1;
+            const safeId = c.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+            const isStackRow = currentGroup === 'stack';
+            const isLogsOpen = !isStackRow && statsModalState.expandedLogs.has(c.name);
+            const cpuBarClass = c.avg_cpu >= 80 ? 'critical' : c.avg_cpu >= 50 ? 'warning' : 'bar-cpu';
+            const cpuWidth = c.avg_cpu > 0 ? Math.max(2, Math.min(100, (c.avg_cpu / maxAvgCpu) * 100)) : 0;
+
+            const memRef = !isStackRow && c.mem_limit_bytes > 0 ? c.mem_limit_bytes : maxAvgMem;
+            const memWidth = c.avg_mem_bytes > 0 ? Math.max(2, Math.min(100, (c.avg_mem_bytes / memRef) * 100)) : 0;
+            const showGpuCol = hasAnyGpu || c.has_gpu;
+            const gpuWidth = c.avg_gpu != null && c.avg_gpu > 0 ? Math.max(2, Math.min(100, c.avg_gpu)) : 0;
+
+            const containerCount = c.container_count || (c.containers ? c.containers.length : 0);
+            const subPill = isStackRow
+                ? `<span class="stats-stack-pill">${containerCount} ${containerCount === 1 ? 'container' : 'containers'}</span>`
+                : (c.stack ? `<span class="stats-stack-pill">${escapeHtml(capitalize(c.stack))}</span>` : '');
+            const membersSummary = isStackRow && c.containers && c.containers.length
+                ? `<span class="stats-members-summary muted truncate" title="${escapeHtml(c.containers.join(', '))}">${escapeHtml(c.containers.slice(0, 4).join(', '))}${c.containers.length > 4 ? ` +${c.containers.length - 4}` : ''}</span>`
+                : '';
+
+            html += `
+            <div class="stats-card">
+                <div class="stats-card-header">
+                    <div class="stats-card-left">
+                        <span class="stats-rank-num ${rank === 1 ? 'stats-rank-1' : ''}">${rank}</span>
+                        <span class="state-dot ${c.state === 'running' ? '' : 'inactive'}" title="${c.state === 'running' ? 'Running' : 'Stopped'}"></span>
+                        <span class="stats-card-title">${escapeHtml(isStackRow ? capitalize(c.name) : c.name)}</span>
+                        ${subPill}
+                        <span class="stats-duration-pill">${escapeHtml(c.duration_formatted)} tracked</span>
+                        ${membersSummary}
+                    </div>
+                    <div class="stats-card-actions">
+                        ${!isStackRow ? `
+                        <button type="button" data-stats-action="toggle-logs" data-container="${escapeHtml(c.name)}" class="stats-btn-logs" aria-label="Toggle logs for ${escapeHtml(c.name)}">
+                            <i class="fa-solid ${isLogsOpen ? 'fa-chevron-up' : 'fa-terminal'}"></i> ${isLogsOpen ? 'Hide logs' : 'Logs'}
+                        </button>` : ''}
+                        <button type="button" data-stats-action="${isStackRow ? 'inspect-stack' : 'inspect'}" data-container="${escapeHtml(c.name)}" class="stats-btn-chart" aria-label="View history chart for ${escapeHtml(c.name)}">
+                            <i class="fa-solid fa-chart-line"></i> Chart
+                        </button>
+                    </div>
+                </div>
+
+                <div class="stats-metrics-row ${showGpuCol ? 'stats-metrics-3' : ''}">
+                    <div class="stats-metric-col">
+                        <div class="stats-metric-top">
+                            <span class="stats-metric-name">CPU</span>
+                            <span class="stats-metric-numbers">
+                                <strong>${c.avg_cpu}%</strong> <span class="muted">avg</span>
+                                <span class="stats-sep">·</span>
+                                <span class="muted">Peak</span> <strong>${c.max_cpu}%</strong>
+                            </span>
+                        </div>
+                        <div class="thin-bar">
+                            <span class="${cpuBarClass}" style="width: ${cpuWidth}%;"></span>
+                        </div>
+                    </div>
+
+                    <div class="stats-metric-col">
+                        <div class="stats-metric-top">
+                            <span class="stats-metric-name">RAM</span>
+                            <span class="stats-metric-numbers">
+                                <strong>${escapeHtml(c.avg_mem_formatted)}</strong> <span class="muted">avg</span>
+                                <span class="stats-sep">·</span>
+                                <span class="muted">Peak</span> <strong>${escapeHtml(c.max_mem_formatted)}</strong>
+                                ${!isStackRow && c.mem_limit_formatted && c.mem_limit_formatted !== '—' ? `<span class="stats-sep">·</span><span class="muted">Limit ${escapeHtml(c.mem_limit_formatted)}</span>` : ''}
+                            </span>
+                        </div>
+                        <div class="thin-bar">
+                            <span class="bar-mem" style="width: ${memWidth}%;"></span>
+                        </div>
+                    </div>
+
+                    ${showGpuCol ? `
+                    <div class="stats-metric-col">
+                        <div class="stats-metric-top">
+                            <span class="stats-metric-name">GPU</span>
+                            <span class="stats-metric-numbers">
+                                ${c.avg_gpu != null ? `<strong>${c.avg_gpu}%</strong> <span class="muted">avg</span><span class="stats-sep">·</span><span class="muted">Peak</span> <strong>${c.max_gpu ?? c.avg_gpu}%</strong>` : '<span class="muted">—</span>'}
+                                ${c.avg_vram_formatted && c.avg_vram_formatted !== '—' ? `<span class="stats-sep">·</span><span class="muted">VRAM</span> <strong>${escapeHtml(c.max_vram_formatted || c.avg_vram_formatted)}</strong>` : ''}
+                            </span>
+                        </div>
+                        <div class="thin-bar">
+                            <span class="bar-gpu" style="width: ${gpuWidth}%;"></span>
+                        </div>
+                    </div>` : ''}
+                </div>
+
+                ${!isStackRow ? `
+                <div id="statsLogs-${safeId}" class="stats-inline-logs ${isLogsOpen ? '' : 'hidden'}">
+                    <div class="stats-inline-logs-header">
+                        <div class="stats-inline-logs-controls">
+                            <input type="search" id="statsLogSearch-${safeId}" placeholder="Filter logs…" class="drawer-input-sm">
+                            <label class="stats-inline-ts"><input type="checkbox" id="statsLogTs-${safeId}" checked> Timestamps</label>
+                            <span id="statsLogStatus-${safeId}" class="muted">Fetching logs…</span>
+                        </div>
+                        <div class="stats-inline-logs-controls">
+                            <button type="button" data-stats-action="copy-inline-logs" data-container="${escapeHtml(c.name)}" class="drawer-mini-btn">Copy</button>
+                            <button type="button" data-stats-action="download-inline-logs" data-container="${escapeHtml(c.name)}" class="drawer-mini-btn">Download</button>
+                            <button type="button" data-stats-action="open-full-logs" data-container="${escapeHtml(c.name)}" class="drawer-mini-btn accent">Full view ↗</button>
+                        </div>
+                    </div>
+                    <pre id="statsLogText-${safeId}" class="stats-inline-logs-pre">Fetching logs output…</pre>
+                </div>` : ''}
+            </div>
+            `;
+        });
+    }
+
+    html += `
+        </div>
+    </div>
+    `;
+
+    contentEl.innerHTML = html;
+
+    const tlCanvas = document.getElementById('historyTimelineCanvas');
+    const tlTooltip = document.getElementById('historyTimelineTooltip');
+    const tlStatus = document.getElementById('historyTimelineStatus');
+    if (tlCanvas && tlTooltip && tlStatus) {
+        historyTimelineChart?.destroy();
+        const chartRange = currentRange === 0 ? 2592000 : Math.max(3600, currentRange);
+        historyTimelineChart = new HistoryChart(tlCanvas, tlTooltip, tlStatus, {
+            type: 'host',
+            range: chartRange
+        });
+        historyTimelineChart.fetch();
+    }
+
+    const searchInput = document.getElementById('statsSearchInput');
+    if (searchInput) {
+        searchInput.addEventListener('input', () => {
+            statsModalState.query = searchInput.value;
+            renderStatsView();
+            const freshInput = document.getElementById('statsSearchInput');
+            if (freshInput) {
+                freshInput.focus();
+                freshInput.setSelectionRange(freshInput.value.length, freshInput.value.length);
+            }
+        });
+    }
+
+    for (const cName of statsModalState.expandedLogs) {
+        refreshInlineLogs(cName);
+    }
+}
+
+function fallbackTopStats() {
+    const data = (typeof dashboardData === 'function' ? dashboardData() : latestData) || latestData;
+    const isStack = statsModalState.groupBy === 'stack';
+    const items = [];
+    if (data && data.stacks) {
+        if (isStack) {
+            for (const stack of Object.values(data.stacks)) {
+                const cpu = Number((stack.total_cpu || 0).toFixed(1));
+                const mem = Number(stack.total_mem_bytes || 0);
+                items.push({
+                    name: stack.name,
+                    stack: stack.name,
+                    state: (stack.containers || []).some(isRunning) ? 'running' : 'exited',
+                    avg_cpu: cpu, max_cpu: cpu,
+                    avg_mem_bytes: mem, avg_mem_formatted: formatMemBytes(mem),
+                    max_mem_bytes: mem, max_mem_formatted: formatMemBytes(mem),
+                    container_count: (stack.containers || []).length,
+                    containers: (stack.containers || []).map(c => c.name),
+                    has_gpu: false, avg_gpu: null, max_gpu: null,
+                    duration_formatted: 'Live'
+                });
+            }
+        } else {
+            for (const stack of Object.values(data.stacks)) {
+                for (const c of (stack.containers || [])) {
+                    const mem = Number(c.mem_used_bytes || 0);
+                    const cpu = Number(c.cpu_perc || 0);
+                    items.push({
+                        name: c.name,
+                        stack: c.stack || stack.name || 'Standalone',
+                        service: c.service || '',
+                        state: c.state || 'running',
+                        avg_cpu: cpu, max_cpu: cpu,
+                        avg_mem_bytes: mem, avg_mem_formatted: formatMemBytes(mem),
+                        max_mem_bytes: mem, max_mem_formatted: formatMemBytes(mem),
+                        has_gpu: Boolean(c.gpu_stats_available),
+                        avg_gpu: c.gpu_perc ?? null, max_gpu: c.gpu_perc ?? null,
+                        avg_vram_formatted: c.gpu_memory_bytes != null ? formatMemBytes(c.gpu_memory_bytes) : '—',
+                        max_vram_formatted: c.gpu_memory_bytes != null ? formatMemBytes(c.gpu_memory_bytes) : '—',
+                        samples: 1,
+                        duration_formatted: 'Live'
+                    });
+                }
+            }
+        }
+    }
+    const sort = statsModalState.sort;
+    if (sort === 'mem') {
+        items.sort((a, b) => b.avg_mem_bytes - a.avg_mem_bytes);
+    } else if (sort === 'gpu') {
+        items.sort((a, b) => (b.avg_gpu ?? -1) - (a.avg_gpu ?? -1) || b.avg_cpu - a.avg_cpu);
+    } else if (sort === 'combined') {
+        items.sort((a, b) => (b.avg_cpu + (b.avg_mem_bytes / (1024 * 1024 * 100))) - (a.avg_cpu + (a.avg_mem_bytes / (1024 * 1024 * 100))));
+    } else {
+        items.sort((a, b) => b.avg_cpu - a.avg_cpu);
+    }
+    const rangeLabels = { 3600: '1 hour', 86400: '24 hours', 604800: '7 days', 2592000: '30 days', 0: 'All time' };
+    return {
+        group_by: statsModalState.groupBy,
+        range_seconds: statsModalState.range,
+        range_label: rangeLabels[statsModalState.range] || 'Live',
+        sort,
+        has_gpu: items.some(x => x.has_gpu),
+        items: items.slice(0, 50),
+        containers: items.slice(0, 50)
+    };
+}
+
+async function fetchAndRenderStats() {
+    stopAllInlineLogs();
+    statsModalState.loading = true;
+    const contentEl = document.getElementById('historyViewContent');
+    if (contentEl && !statsModalState.data) {
+        contentEl.innerHTML = '<div class="stats-empty"><p>Loading historical statistics…</p></div>';
+    }
+    const seq = ++historyFetchSeq;
+    try {
+        const qs = `range=${statsModalState.range}&sort=${statsModalState.sort}&group_by=${statsModalState.groupBy}&limit=50`;
+        let res = await fetch(`/api/stats/top?${qs}`);
+        if (!res.ok) res = await fetch(`/api/history/top?${qs}`);
+        if (!res.ok) throw new Error('Could not fetch top statistics');
+        const data = await res.json();
+        if (seq !== historyFetchSeq || activeMainView !== 'history') return;
+        statsModalState.data = data;
+        renderStatsView();
+    } catch (err) {
+        if (seq !== historyFetchSeq || activeMainView !== 'history') return;
+        const fallback = fallbackTopStats();
+        if (fallback.items && fallback.items.length > 0) {
+            statsModalState.data = fallback;
+            renderStatsView();
+            return;
+        }
+        if (contentEl) {
+            contentEl.innerHTML = `
+                <div class="stats-empty">
+                    <p>Could not load resource statistics</p>
+                    <p class="muted">Check Dockpit backend connectivity and retry.</p>
+                    <button type="button" data-stats-action="reload" class="drawer-action-btn" style="margin-top:10px">Retry</button>
+                </div>
+            `;
+        }
+    } finally {
+        statsModalState.loading = false;
+    }
+}
+
+function openResourceStats(range = 86400, sort = 'cpu', groupBy = 'stack') {
+    statsModalState.range = range;
+    statsModalState.sort = sort;
+    statsModalState.groupBy = groupBy;
+    statsModalState.query = '';
+    statsModalState.expandedLogs.clear();
+    switchMainView('history');
+}
+
 
 window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeModal();
@@ -1836,7 +2449,16 @@ function updateSystemIndicator(data, failed = false) {
     warning.classList.toggle('hidden', !error && !stale);
 }
 const historyChart = new HostHistoryChart(document.getElementById('hostHistory'), document.getElementById('historyTooltip'), document.getElementById('historyStatus'));
-document.querySelectorAll('[data-range]').forEach(button => button.addEventListener('click', () => historyChart.setRange(Number(button.dataset.range))));
+document.querySelectorAll('.history-panel:not(.container-history-panel):not(.stack-history-panel) [data-range]').forEach(button => button.addEventListener('click', () => historyChart.setRange(Number(button.dataset.range))));
+
+const drawerTabsEl = document.getElementById('drawerTabs');
+if (drawerTabsEl) {
+    drawerTabsEl.addEventListener('click', event => {
+        const btn = event.target.closest('[data-drawer-tab]');
+        if (btn) switchDrawerTab(btn.dataset.drawerTab);
+    });
+}
+
 async function showDiagnostics() {
     openModal('System status', 'Docker connectivity, measurement availability and polling cost', '<div id="diagnosticsPanel">Loading…</div>', 'fa-circle-info', showDiagnostics);
     const generation = modalGeneration;
@@ -1859,14 +2481,69 @@ async function showDiagnostics() {
     }
 }
 document.addEventListener('click', event => {
+    const statsGroupBtn = event.target.closest('[data-stats-group]');
+    if (statsGroupBtn) {
+        statsModalState.groupBy = statsGroupBtn.dataset.statsGroup;
+        fetchAndRenderStats();
+        return;
+    }
+    const statsRangeBtn = event.target.closest('[data-stats-range]');
+    if (statsRangeBtn) {
+        statsModalState.range = Number(statsRangeBtn.dataset.statsRange);
+        fetchAndRenderStats();
+        return;
+    }
+    const statsSortBtn = event.target.closest('[data-stats-sort]');
+    if (statsSortBtn) {
+        statsModalState.sort = statsSortBtn.dataset.statsSort;
+        fetchAndRenderStats();
+        return;
+    }
+    const statsActionBtn = event.target.closest('[data-stats-action]');
+    if (statsActionBtn) {
+        const action = statsActionBtn.dataset.statsAction;
+        const container = statsActionBtn.dataset.container;
+        const chartRange = statsModalState.range === 0 ? 604800 : Math.min(604800, Math.max(3600, statsModalState.range));
+        if (action === 'reload') {
+            fetchAndRenderStats();
+        } else if (action === 'toggle-logs') {
+            toggleInlineLogs(container);
+        } else if (action === 'inspect') {
+            inspectContainer(container, 'usage', chartRange);
+        } else if (action === 'inspect-stack') {
+            inspectStackHistory(container, chartRange);
+        } else if (action === 'open-full-logs') {
+            inspectContainer(container, 'logs');
+        } else if (action === 'copy-inline-logs') {
+            const safeId = container.replace(/[^a-zA-Z0-9_-]/g, '_');
+            const pre = document.getElementById(`statsLogText-${safeId}`);
+            if (pre) copyText(pre.textContent, statsActionBtn);
+        } else if (action === 'download-inline-logs') {
+            const safeId = container.replace(/[^a-zA-Z0-9_-]/g, '_');
+            const pre = document.getElementById(`statsLogText-${safeId}`);
+            if (pre) {
+                const url = URL.createObjectURL(new Blob([pre.textContent], {type:'text/plain;charset=utf-8'}));
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = container + '.log';
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+            }
+        }
+        return;
+    }
+
     const button = event.target.closest('[data-action]');
     if (!button || event.target.closest('a')) return;
     const value = button.dataset.value;
     const actions = {
-        close: closeModal, refresh: () => fetchStats(true), auto: toggleAutoRefresh,
+        close: closeModal, refresh: () => { fetchStats(true); if (activeMainView === 'history') fetchAndRenderStats(); }, auto: toggleAutoRefresh,
+        view: () => switchMainView(value),
         expand: () => toggleExpandAll(!Object.keys(dashboardData()?.stacks || {}).every(key => expandedStacks.has(key))), stack: () => toggleStack(value),
         card: () => openTopCardModal(value), filter: () => setQuickFilter(value),
         inspect: () => inspectContainer(value), logs: () => viewLogs(value),
+        'stack-usage': () => toggleStackUsage(value),
+        'resource-stats': () => openResourceStats(),
         copy: () => copyText(value, button), 'copy-logs': () => copyText(document.getElementById('logText')?.textContent, button),
         organize: () => organizeStacks(value), 'stack-assign': () => assignStack(), 'stack-reset': () => assignStack(true),
         'stack-select': () => { document.querySelectorAll('.stack-choice:not([hidden]) input').forEach(input => { input.checked = true; }); updateStackSelection(); },
@@ -1932,6 +2609,7 @@ document.addEventListener('visibilitychange', () => {
         historyChart.stop();
         clearTimeout(logTimer);
         logAbort?.abort();
+        stopAllInlineLogs();
     } else {
         if (autoRefresh) { fetchStats(); startInterval(); historyChart.start(); }
         if (logState && !logState.paused) refreshLogs();

@@ -6,6 +6,7 @@ server-side secret stripping, and injection prevention.
 
 import json
 import io
+import os
 import tempfile
 import sys
 from pathlib import Path
@@ -245,9 +246,62 @@ class SocketTests(unittest.TestCase):
         row = monitor.container_metadata(container_fixture(labels={'dockpit.url': 'https://example.com/app'}))
         self.assertEqual(row['url'], 'https://example.com/app')
 
+    def test_container_display_name_capitalized(self):
+        row = monitor.container_metadata(container_fixture(name='nginx_web', labels={}))
+        self.assertEqual(row['display_name'], 'Nginx_web')
+        row = monitor.container_metadata(container_fixture(name='redis', labels={'dockpit.name': 'redis-cache'}))
+        self.assertEqual(row['display_name'], 'Redis-cache')
+
     def test_hidden_containers_are_excluded(self):
         with patch.object(monitor, 'get_system_metrics', return_value=system_fixture()), patch.object(monitor, 'docker_json', return_value=[container_fixture(labels={'dockpit.hide': 'true'})]):
             self.assertEqual(monitor._fetch_docker_metrics_socket()['total_containers'], 0)
+
+    def test_helper_and_stale_ephemeral_containers_are_filtered_and_queued_for_prune(self):
+        now = time.time()
+        app_running = container_fixture('web_app', 'running', 'Up 5 hours (healthy)', {'com.docker.compose.project': 'web', 'com.docker.compose.service': 'app'})
+        guard_helper = container_fixture('helper-guard-123', 'created', 'Created', {'custom.helper': 'true', 'com.docker.compose.project': 'web', 'com.docker.compose.service': 'app'})
+        guard_helper['Created'] = now - 7200
+        superseded = container_fixture('web_app-before-frontend', 'exited', 'Exited (0) 2 days ago', {'com.docker.compose.project': 'web', 'com.docker.compose.service': 'app'})
+        oneoff = container_fixture('demo_run_1', 'exited', 'Exited (0) 15 minutes ago', {'com.docker.compose.project': 'demo', 'com.docker.compose.service': 'run', 'com.docker.compose.oneoff': 'true'})
+        canary = container_fixture('demo-v289-test', 'exited', 'Exited (1) 2 hours ago', {'com.docker.compose.project': 'demo-canary', 'com.docker.compose.service': 'app-test'})
+        long_stopped = container_fixture('old_worker', 'exited', 'Exited (0) 3 days ago', {'com.docker.compose.project': 'demo', 'com.docker.compose.service': 'worker'})
+        fresh_stopped = container_fixture('fresh_worker', 'exited', 'Exited (0) 2 minutes ago', {'com.docker.compose.project': 'demo', 'com.docker.compose.service': 'fresh'})
+        synthetic_stopped = container_fixture('synthetic', 'exited', 'Exited (1)', {'com.docker.compose.project': 'demo', 'com.docker.compose.service': 'other'})
+        containers = [app_running, guard_helper, superseded, oneoff, canary, long_stopped, fresh_stopped, synthetic_stopped]
+
+        def docker(path, *args):
+            return containers if path.startswith('/containers/json') else {}
+
+        with patch.object(monitor, 'HIDE_LABELS', ('custom.helper',)), patch.object(monitor, 'get_system_metrics', return_value=system_fixture()), patch.object(monitor, 'docker_json', side_effect=docker):
+            result = monitor._fetch_docker_metrics_socket()
+
+        visible_names = {c['name'] for s in result['stacks'].values() for c in s['containers']}
+        self.assertEqual(visible_names, {'web_app', 'fresh_worker', 'synthetic'})
+        self.assertEqual(result['running_containers'], 1)
+        self.assertEqual(result['total_containers'], 3)
+        self.assertEqual(result['hidden_containers'], 5)
+        self.assertEqual(
+            set(result['_stale_ids']),
+            {superseded['Id'], oneoff['Id'], canary['Id'], long_stopped['Id']},
+        )
+        self.assertNotIn(guard_helper['Id'], result['_stale_ids'])
+
+    def test_cli_filters_stale_created_and_poll_once_prunes_without_exposing_stale_ids(self):
+        containers = [
+            {'ID': 'run1', 'Names': 'app', 'Image': 'demo:1', 'Labels': 'com.docker.compose.project=demo,com.docker.compose.service=app', 'State': 'running', 'Status': 'Up 2 hours', 'RunningFor': '2 hours ago'},
+            {'ID': 'abandoned1', 'Names': 'abandoned', 'Image': 'demo:1', 'Labels': '', 'State': 'created', 'Status': 'Created', 'RunningFor': '2 hours ago'},
+            {'ID': 'guard1', 'Names': 'helper-guard-abc', 'Image': 'demo:1', 'Labels': 'dockpit.hide=true', 'State': 'created', 'Status': 'Created', 'RunningFor': '5 hours ago'},
+        ]
+        responses = [subprocess.CompletedProcess([], 0, '\n'.join(map(json.dumps, rows))) for rows in (containers, [])]
+        with patch.object(monitor.subprocess, 'run', side_effect=responses), patch.object(monitor, 'get_system_metrics', return_value=system_fixture()):
+            cli = monitor._fetch_docker_metrics_subprocess()
+        self.assertEqual(cli['total_containers'], 1)
+        self.assertEqual(cli['_stale_ids'], ['abandoned1'])
+
+        with patch.object(monitor, 'fetch_docker_metrics', return_value=cli), patch.object(monitor, 'prune_stale_containers') as prune:
+            self.assertTrue(monitor.poll_once())
+            prune.assert_called_once_with(['abandoned1'])
+            self.assertNotIn('_stale_ids', monitor.cached_data)
 
     def test_missing_host_measurements_have_no_fabricated_capacity(self):
         with tempfile.TemporaryDirectory() as root, patch.object(monitor, 'PROC_DIR', root), patch.object(monitor, 'ROOT_DIR', root + '/missing'), patch.object(monitor, 'get_docker_engine_details', return_value={}), patch.object(monitor, 'get_block_devices', return_value=[]):
@@ -365,6 +419,74 @@ class HttpHardeningTests(ServerTests):
         for endpoint in ['history', 'diagnostics']:
             with urlopen(self.url + '/api/' + endpoint) as response:
                 self.assertIsInstance(json.load(response), dict)
+
+
+class BlockDeviceTests(unittest.TestCase):
+    def test_block_device_resolution_and_mounts(self):
+        with tempfile.TemporaryDirectory() as root:
+            # Setup mock sys/block, dev/disk/by-id, run/udev/data, and proc
+            sys_block = os.path.join(root, "sys/block")
+            os.makedirs(os.path.join(sys_block, "sda", "sda1"), exist_ok=True)
+            os.makedirs(os.path.join(sys_block, "sda", "device"), exist_ok=True)
+            os.makedirs(os.path.join(sys_block, "sda", "queue"), exist_ok=True)
+            
+            # Disk model and rotational
+            with open(os.path.join(sys_block, "sda", "device", "model"), "w") as f:
+                f.write("TEST_HDD_MODEL\n")
+            with open(os.path.join(sys_block, "sda", "queue", "rotational"), "w") as f:
+                f.write("1\n")
+            with open(os.path.join(sys_block, "sda", "size"), "w") as f:
+                f.write("1000000\n")
+            with open(os.path.join(sys_block, "sda", "sda1", "size"), "w") as f:
+                f.write("1000000\n")
+            with open(os.path.join(sys_block, "sda", "dev"), "w") as f:
+                f.write("8:0\n")
+            with open(os.path.join(sys_block, "sda", "sda1", "dev"), "w") as f:
+                f.write("8:1\n")
+
+            # SCSI VPD page 0x80 for sda serial
+            vpd_payload = b"\x00\x80\x00\x08TESTSER1"
+            with open(os.path.join(sys_block, "sda", "device", "vpd_pg80"), "wb") as f:
+                f.write(vpd_payload)
+
+            # dev/disk/by-id
+            by_id = os.path.join(root, "dev/disk/by-id")
+            os.makedirs(by_id, exist_ok=True)
+            os.symlink("../../sda", os.path.join(by_id, "ata-TEST_HDD_MODEL_TESTSER1"))
+            os.symlink("../../sda1", os.path.join(by_id, "ata-TEST_HDD_MODEL_TESTSER1-part1"))
+
+            # proc/1/mountinfo
+            proc_dir = os.path.join(root, "proc")
+            os.makedirs(os.path.join(proc_dir, "1"), exist_ok=True)
+            mountinfo_content = (
+                "50 1 8:1 / /data ext4 rw - ext4 /dev/sda1 rw\n"
+                "99 1 8:1 /etc/hosts /etc/hosts ext4 ro - ext4 /dev/sda1 ro\n"
+            )
+            with open(os.path.join(proc_dir, "1", "mountinfo"), "w") as f:
+                f.write(mountinfo_content)
+
+            # Target mount directory for disk_usage
+            data_dir = os.path.join(root, "data")
+            os.makedirs(data_dir, exist_ok=True)
+
+            monitor._hw_cache["disks"] = None
+            monitor._hw_cache["last_disk_scan"] = 0
+            with patch.object(monitor, "ROOT_DIR", root), patch.object(monitor, "PROC_DIR", proc_dir):
+                devices = monitor.get_block_devices()
+
+            self.assertEqual(len(devices), 1)
+            dev = devices[0]
+            self.assertEqual(dev["device"], "/dev/sda")
+            self.assertEqual(dev["type"], "HDD")
+            self.assertEqual(dev["model"], "TEST_HDD_MODEL")
+            self.assertEqual(dev["serial"], "TESTSER1")
+            self.assertEqual(dev["id"], "ata-TEST_HDD_MODEL_TESTSER1")
+            self.assertEqual(len(dev["partitions"]), 1)
+            part = dev["partitions"][0]
+            self.assertEqual(part["device"], "/dev/sda1")
+            self.assertEqual(part["mount"], "/data")
+            self.assertEqual(part["id"], "ata-TEST_HDD_MODEL_TESTSER1-part1")
+            self.assertIsNotNone(part["usage"])
 
 
 if __name__ == '__main__':
