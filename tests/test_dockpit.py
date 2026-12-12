@@ -256,6 +256,53 @@ class SocketTests(unittest.TestCase):
         with patch.object(monitor, 'get_system_metrics', return_value=system_fixture()), patch.object(monitor, 'docker_json', return_value=[container_fixture(labels={'dockpit.hide': 'true'})]):
             self.assertEqual(monitor._fetch_docker_metrics_socket()['total_containers'], 0)
 
+    def test_helper_and_stale_ephemeral_containers_are_filtered_and_queued_for_prune(self):
+        now = time.time()
+        app_running = container_fixture('web_app', 'running', 'Up 5 hours (healthy)', {'com.docker.compose.project': 'web', 'com.docker.compose.service': 'app'})
+        guard_helper = container_fixture('helper-guard-123', 'created', 'Created', {'custom.helper': 'true', 'com.docker.compose.project': 'web', 'com.docker.compose.service': 'app'})
+        guard_helper['Created'] = now - 7200
+        superseded = container_fixture('web_app-before-frontend', 'exited', 'Exited (0) 2 days ago', {'com.docker.compose.project': 'web', 'com.docker.compose.service': 'app'})
+        oneoff = container_fixture('demo_run_1', 'exited', 'Exited (0) 15 minutes ago', {'com.docker.compose.project': 'demo', 'com.docker.compose.service': 'run', 'com.docker.compose.oneoff': 'true'})
+        canary = container_fixture('demo-v289-test', 'exited', 'Exited (1) 2 hours ago', {'com.docker.compose.project': 'demo-canary', 'com.docker.compose.service': 'app-test'})
+        long_stopped = container_fixture('old_worker', 'exited', 'Exited (0) 3 days ago', {'com.docker.compose.project': 'demo', 'com.docker.compose.service': 'worker'})
+        fresh_stopped = container_fixture('fresh_worker', 'exited', 'Exited (0) 2 minutes ago', {'com.docker.compose.project': 'demo', 'com.docker.compose.service': 'fresh'})
+        synthetic_stopped = container_fixture('synthetic', 'exited', 'Exited (1)', {'com.docker.compose.project': 'demo', 'com.docker.compose.service': 'other'})
+        containers = [app_running, guard_helper, superseded, oneoff, canary, long_stopped, fresh_stopped, synthetic_stopped]
+
+        def docker(path, *args):
+            return containers if path.startswith('/containers/json') else {}
+
+        with patch.object(monitor, 'HIDE_LABELS', ('custom.helper',)), patch.object(monitor, 'get_system_metrics', return_value=system_fixture()), patch.object(monitor, 'docker_json', side_effect=docker):
+            result = monitor._fetch_docker_metrics_socket()
+
+        visible_names = {c['name'] for s in result['stacks'].values() for c in s['containers']}
+        self.assertEqual(visible_names, {'web_app', 'fresh_worker', 'synthetic'})
+        self.assertEqual(result['running_containers'], 1)
+        self.assertEqual(result['total_containers'], 3)
+        self.assertEqual(result['hidden_containers'], 5)
+        self.assertEqual(
+            set(result['_stale_ids']),
+            {superseded['Id'], oneoff['Id'], canary['Id'], long_stopped['Id']},
+        )
+        self.assertNotIn(guard_helper['Id'], result['_stale_ids'])
+
+    def test_cli_filters_stale_created_and_poll_once_prunes_without_exposing_stale_ids(self):
+        containers = [
+            {'ID': 'run1', 'Names': 'app', 'Image': 'demo:1', 'Labels': 'com.docker.compose.project=demo,com.docker.compose.service=app', 'State': 'running', 'Status': 'Up 2 hours', 'RunningFor': '2 hours ago'},
+            {'ID': 'abandoned1', 'Names': 'abandoned', 'Image': 'demo:1', 'Labels': '', 'State': 'created', 'Status': 'Created', 'RunningFor': '2 hours ago'},
+            {'ID': 'guard1', 'Names': 'helper-guard-abc', 'Image': 'demo:1', 'Labels': 'dockpit.hide=true', 'State': 'created', 'Status': 'Created', 'RunningFor': '5 hours ago'},
+        ]
+        responses = [subprocess.CompletedProcess([], 0, '\n'.join(map(json.dumps, rows))) for rows in (containers, [])]
+        with patch.object(monitor.subprocess, 'run', side_effect=responses), patch.object(monitor, 'get_system_metrics', return_value=system_fixture()):
+            cli = monitor._fetch_docker_metrics_subprocess()
+        self.assertEqual(cli['total_containers'], 1)
+        self.assertEqual(cli['_stale_ids'], ['abandoned1'])
+
+        with patch.object(monitor, 'fetch_docker_metrics', return_value=cli), patch.object(monitor, 'prune_stale_containers') as prune:
+            self.assertTrue(monitor.poll_once())
+            prune.assert_called_once_with(['abandoned1'])
+            self.assertNotIn('_stale_ids', monitor.cached_data)
+
     def test_missing_host_measurements_have_no_fabricated_capacity(self):
         with tempfile.TemporaryDirectory() as root, patch.object(monitor, 'PROC_DIR', root), patch.object(monitor, 'ROOT_DIR', root + '/missing'), patch.object(monitor, 'get_docker_engine_details', return_value={}), patch.object(monitor, 'get_block_devices', return_value=[]):
             result = monitor.get_system_metrics()

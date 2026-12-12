@@ -5,7 +5,10 @@ All endpoints require the same trusted deployment as the dashboard. Dockpit has 
 | Endpoint | Response |
 |---|---|
 | `GET /api/stats` | Latest snapshot, `timestamp` (Unix seconds), `stale`, `backend`, `system`, totals and `stacks` |
-| `GET /api/history` | `retention_seconds: 3600`, `points` with `timestamp`, `host_cpu`, `host_memory`, `docker_cpu`, `docker_memory` |
+| `GET /api/history` | Host history (`range=300..2592000`, `since=<cursor>`); in-memory up to 1h and SQLite `host_rollups` beyond 1h, including `host_cpu`, `host_memory`, `host_gpu`, `host_vram` |
+| `GET /api/history/container?name=<id>&range=<sec>` | Per-container CPU, RAM, GPU, and VRAM history (in-memory up to 1h, SQLite rollups up to 35d) |
+| `GET /api/history/stack?name=<stack>&range=<sec>` | Per-stack aggregated CPU, RAM, GPU, and VRAM series (in-memory up to 1h, SQLite rollups up to 35d) |
+| `GET /api/stats/top` | Ranked historical usage (`group_by=container\|stack`, `range=3600\|86400\|604800\|2592000\|0`, `sort=cpu\|mem\|gpu\|combined\|name`, `limit=50`) |
 | `GET /api/diagnostics` | Version, poll interval, stale flag, socket existence/accessibility, backend, last attempt/success/error and measurement availability |
 | `GET /api/inspect?name=<name-or-id>` | Allowlisted runtime inspection fields |
 | `GET /api/logs?name=<name-or-id>&tail=100&timestamps=1` | UTF-8 text; at most 500 requested lines and 1 MiB |

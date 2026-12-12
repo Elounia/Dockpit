@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Redesign the dashboard around two primary views (**Live** and **History**), removing duplicate toolbar/header stats buttons and tightening vertical spacing above the fold.
+- Add full-width **History** workspace supporting **By Stack** and **By Container** rankings across `1h`, `24h`, `7d`, `30d`, and `All`, with an embedded multi-day host timeline chart and inline searchable logs.
+- Extend `stats.db` SQLite rollups (`container_rollups` and `host_rollups`) and `TieredHistory`/`ContainerSeries` with GPU utilization and VRAM tracking, plus `24h`/`7d`/`30d` time-series endpoints for host, stacks, and containers.
+- Unify host detail drawers (CPU, RAM, Storage, GPU, System) and fix layout issues including `RAM` label wrapping in stats cards, mobile `Unavailable` sizing, singular/plural container counts, and consistent `MiB`/`GiB` memory units.
+- Add configurable helper/stale container filtering (`DOCKPIT_HIDE_PREFIXES`, `DOCKPIT_HIDE_LABELS`, `DOCKPIT_STALE_CONTAINER_TTL`, `DOCKPIT_EPHEMERAL_CONTAINER_TTL`, and opt-in `DOCKPIT_AUTO_PRUNE_STALE`).
+- Refresh representative GitHub screenshots (`assets/screenshot-overview.png`, `assets/screenshot-history.png`).
+
 ## 1.2.0 — 2026-11-09
 
 - Add Resource Statistics & Logs leaderboard modal (`/api/stats/top` and `/api/history/top`) ranking containers by highest CPU, memory, or combined usage across 1 hour, 24 hours, 7 days, 30 days, or all time.

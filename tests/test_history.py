@@ -269,3 +269,109 @@ class SamplingTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_helper_and_non_running_containers_do_not_pollute_rollups_or_series(self):
+        from dockpit.history import ContainerHistoryRecorder
+        with patch.dict('os.environ', {'DOCKPIT_HIDE_PREFIXES': 'helper-guard-'}):
+            recorder = ContainerHistoryRecorder(db_path=":memory:")
+            now = time.time()
+            bucket = int((now - 600) // 300 * 300)
+
+            def seed(conn):
+                conn.execute("""
+                    INSERT INTO container_rollups (
+                        bucket_timestamp, container_key, container_name, stack, service, image,
+                        cpu_sum, cpu_max, cpu_count, mem_sum, mem_max, mem_limit, mem_count,
+                        last_state, last_seen
+                    ) VALUES
+                        (?, 'web/web', 'helper-guard-abc', 'web', 'web', 'img', 15.0, 15.0, 1, 1000, 1000, 2000, 1, 'created', ?),
+                        (?, 'standalone/helper-guard-xyz', 'helper-guard-xyz', 'Standalone', 'helper-guard-xyz', 'img', 0.0, 0.0, 1, 0, 0, 0, 1, 'created', ?),
+                        (?, 'standalone/old-transition', 'old-transition', 'Standalone', 'old-transition', 'img', 0.0, 0.0, 1, 0, 0, 0, 1, 'exited', ?)
+                """, (bucket, now - 600, bucket, now - 600, bucket, now - 600))
+
+            recorder.tracker._execute(seed)
+
+            rows = [
+                {'name': 'web', 'compose_project': 'web', 'service': 'web', 'stack': 'web', 'state': 'running', 'cpu_perc': 15.0, 'mem_used_bytes': 1000, 'mem_limit_bytes': 2000},
+                {'name': 'helper-guard-abc', 'compose_project': 'web', 'service': 'web', 'stack': 'web', 'state': 'created', 'cpu_perc': 0.0, 'mem_used_bytes': 0, 'mem_limit_bytes': 2000},
+                {'name': 'stopped_worker', 'compose_project': 'demo', 'service': 'worker', 'stack': 'demo', 'state': 'exited', 'cpu_perc': 0.0, 'mem_used_bytes': 0, 'mem_limit_bytes': 0},
+            ]
+            recorder.record_snapshot(rows, now)
+
+            self.assertEqual(set(recorder.series.keys()), {'web/web'})
+            self.assertIsNone(recorder.get_container_history('helper-guard-abc', now))
+            self.assertIsNone(recorder.get_container_history('stopped_worker', now))
+
+            top = recorder.get_top_resources(range_seconds=0, now=now)
+            self.assertEqual(top['total_containers'], 1)
+            entry = top['containers'][0]
+            self.assertEqual(entry['key'], 'web/web')
+            self.assertEqual(entry['name'], 'web')
+            self.assertEqual(entry['state'], 'running')
+            self.assertEqual(entry['avg_cpu'], 15.0)
+
+    def test_gpu_host_rollups_stack_grouping_and_sqlite_long_range_series(self):
+        from dockpit.history import ContainerHistoryRecorder
+        recorder = ContainerHistoryRecorder(db_path=":memory:")
+        now = time.time()
+        b1 = int((now - 7200) // 300 * 300)
+        b2 = int((now - 3600) // 300 * 300)
+        system = {'host_cpu_pct': 34.5, 'mem_pct': 48.0, 'gpu': {'utilization_pct': 62.0, 'memory_used_bytes': 4 * 1024**3}}
+
+        rows1 = [
+            {'name': 'ollama', 'compose_project': 'ai', 'service': 'ollama', 'stack': 'AI', 'state': 'running', 'cpu_perc': 80.0, 'mem_used_bytes': 2 * 1024**3, 'mem_limit_bytes': 8 * 1024**3, 'gpu_perc': 62.0, 'gpu_memory_bytes': 4 * 1024**3},
+            {'name': 'webui', 'compose_project': 'ai', 'service': 'webui', 'stack': 'AI', 'state': 'running', 'cpu_perc': 10.0, 'mem_used_bytes': 512 * 1024**2, 'mem_limit_bytes': 2 * 1024**3, 'gpu_perc': 0.0, 'gpu_memory_bytes': 0},
+        ]
+        recorder.record_snapshot(rows1, b1 + 30, system=system)
+        recorder.record_snapshot(rows1, b2 + 30, system=system)
+        recorder.tracker.flush()
+
+        # Host 24h SQLite series
+        host_24h = recorder.tracker.get_host_history_series(now, range_seconds=86400)
+        self.assertGreaterEqual(len(host_24h), 2)
+        self.assertAlmostEqual(host_24h[-1]['host_gpu'], 62.0)
+        self.assertEqual(host_24h[-1]['host_vram'], 4 * 1024**3)
+
+        # Container & Stack 24h SQLite series
+        c_24h = recorder.get_container_history('ollama', now, range_seconds=86400)
+        self.assertIsNotNone(c_24h)
+        self.assertGreaterEqual(len(c_24h['points']), 2)
+        self.assertAlmostEqual(c_24h['points'][-1]['gpu'], 62.0)
+
+        s_24h = recorder.get_stack_history('AI', now, range_seconds=86400)
+        self.assertIsNotNone(s_24h)
+        self.assertGreaterEqual(len(s_24h['points']), 2)
+        self.assertAlmostEqual(s_24h['points'][-1]['total_cpu'], 90.0)
+        self.assertAlmostEqual(s_24h['points'][-1]['total_gpu'], 62.0)
+
+        # Stack-grouped top ranking & GPU sorting
+        top_stacks = recorder.get_top_resources(range_seconds=86400, sort_by='gpu', group_by='stack', now=now)
+        self.assertEqual(top_stacks['group_by'], 'stack')
+        self.assertTrue(top_stacks['has_gpu'])
+        self.assertEqual(len(top_stacks['items']), 1)
+        ai_stack = top_stacks['items'][0]
+        self.assertEqual(ai_stack['name'], 'AI')
+        self.assertEqual(ai_stack['container_count'], 2)
+        self.assertAlmostEqual(ai_stack['avg_cpu'], 90.0)
+        self.assertAlmostEqual(ai_stack['avg_gpu'], 62.0)
+
+        # HTTP endpoint check for /api/stats/top?group_by=stack&sort=gpu and /api/history?range=86400
+        server = app.ThreadingHTTPServer(('127.0.0.1', 0), app.DockerCockpitHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}'
+            with patch.object(app, 'container_history', recorder), patch.object(app, 'cached_data', {'system': {'cpus': 8, 'mem_total_bytes': 16 * 1024**3}}):
+                with urlopen(f'{url}/api/stats/top?range=86400&group_by=stack&sort=gpu') as res:
+                    payload = json.load(res)
+                    self.assertEqual(payload['group_by'], 'stack')
+                    self.assertEqual(payload['sort'], 'gpu')
+                    self.assertEqual(payload['items'][0]['name'], 'AI')
+                with urlopen(f'{url}/api/history?range=86400') as res:
+                    hpayload = json.load(res)
+                    self.assertEqual(hpayload['source'], 'sqlite')
+                    self.assertGreaterEqual(len(hpayload['points']), 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()

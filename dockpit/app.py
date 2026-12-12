@@ -24,7 +24,7 @@ from pathlib import Path
 from collections import deque
 from contextlib import closing
 from . import __version__
-from .history import HostSampler, TieredHistory, ContainerHistoryRecorder
+from .history import HostSampler, TieredHistory, ContainerHistoryRecorder, is_hidden_name
 from .gpu import get_gpu_metrics, attach_container_gpu
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +39,12 @@ if not 0.5 <= POLL_INTERVAL <= 3600:
     raise ValueError("DOCKPIT_POLL_INTERVAL must be between 0.5 and 3600 seconds")
 MAX_LOG_BYTES = 1024 * 1024
 STALE_AFTER = max(30, POLL_INTERVAL * 3)
+STALE_CONTAINER_TTL = max(0, int(os.environ.get("DOCKPIT_STALE_CONTAINER_TTL", 86400)))
+EPHEMERAL_CONTAINER_TTL = max(0, int(os.environ.get("DOCKPIT_EPHEMERAL_CONTAINER_TTL", 3600)))
+AUTO_PRUNE_STALE = os.environ.get("DOCKPIT_AUTO_PRUNE_STALE", "0").strip().lower() in ("1", "true", "yes")
+HIDE_LABELS = tuple(k.strip() for k in os.environ.get("DOCKPIT_HIDE_LABELS", "").split(",") if k.strip())
+_last_prune_time = 0.0
+_prune_lock = threading.Lock()
 history = TieredHistory()
 container_history = ContainerHistoryRecorder()
 host_sampler = HostSampler()
@@ -866,7 +872,7 @@ def fetch_single_container_stats(c, host_mem_bytes, cpus):
 def aggregate_snapshot(rows, system, backend):
     attach_container_gpu(rows, system.get("gpu", {}), PROC_DIR)
     group_standalone_containers(rows)
-    container_history.record_snapshot(rows, time.time())
+    container_history.record_snapshot(rows, time.time(), system=system, host_sample=host_sample)
     stacks = {}
     for row in rows:
         stack = stacks.setdefault(row["stack"], {"name": row["stack"], "containers": [], "total_cpu": 0, "total_mem_bytes": 0, "total_pids": 0, "healthy_count": 0, "total_containers": 0})
@@ -929,11 +935,168 @@ def group_standalone_containers(rows):
             row.update(stack=name, stack_source="image")
 
 
+_EPHEMERAL_MARKER_RE = re.compile(
+    r"(?:^|[-_./])(?:test|canary|worktree|transition|before|old|bak|scratch|tmp)(?:$|[-_./0-9])",
+    re.IGNORECASE,
+)
+
+
+def parse_status_age_seconds(status_str):
+    """Parse Docker human duration suffix (e.g. 'Exited (0) 2 days ago') into seconds."""
+    if not status_str or not isinstance(status_str, str):
+        return 0
+    s = status_str.strip().lower()
+    if not s.endswith("ago") or "less than" in s:
+        return 0
+    match = re.search(r"(\d+|an?|about\s+an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago$", s)
+    if not match:
+        return 0
+    raw_num, unit = match.group(1), match.group(2)
+    num = 1 if raw_num.startswith(("a", "about")) else int(raw_num)
+    multipliers = {
+        "second": 1,
+        "minute": 60,
+        "hour": 3600,
+        "day": 86400,
+        "week": 7 * 86400,
+        "month": 30 * 86400,
+        "year": 365 * 86400,
+    }
+    return num * multipliers.get(unit, 0)
+
+
+def is_helper_container(name, labels):
+    """Identify hidden or internal helper containers configured via labels or prefixes."""
+    labels = labels or {}
+    if labels.get("dockpit.hide", "").strip().lower() == "true":
+        return True
+    for label_key in HIDE_LABELS:
+        if labels.get(label_key, "").strip().lower() == "true":
+            return True
+    if is_hidden_name(name):
+        return True
+    return False
+
+
+def is_stale_ephemeral_container(name, state, status, labels, running_compose_services, created_ts=None, now=None):
+    """Detect exited/dead/created one-off, test, superseded, or long-stopped containers."""
+    if state == "running" or state not in ("exited", "dead", "created"):
+        return False
+    labels = labels or {}
+    if labels.get("dockpit.keep", "").strip().lower() == "true":
+        return False
+    age = parse_status_age_seconds(status)
+    if age == 0 and state == "created" and isinstance(created_ts, (int, float)) and created_ts > 0:
+        age = max(0, (now if now is not None else time.time()) - created_ts)
+    if age <= 0:
+        return False
+
+    project = labels.get("com.docker.compose.project", "").strip()
+    service = labels.get("com.docker.compose.service", "").strip()
+    oneoff = labels.get("com.docker.compose.oneoff", "").strip().lower() == "true"
+
+    if oneoff and age >= 600:
+        return True
+    if project and service and (project, service) in running_compose_services and age >= 300:
+        return True
+    if state in ("exited", "dead") and age >= EPHEMERAL_CONTAINER_TTL:
+        is_standalone = not (
+            project
+            or labels.get("com.docker.stack.namespace", "").strip()
+            or labels.get("dockpit.stack", "").strip()
+        )
+        if is_standalone:
+            return True
+        fields = (
+            (name or "").lstrip("/"),
+            project,
+            service,
+            labels.get("com.docker.compose.project.working_dir", ""),
+            labels.get("com.docker.compose.project.config_files", ""),
+        )
+        if any(_EPHEMERAL_MARKER_RE.search(field) for field in fields if field):
+            return True
+    if state in ("exited", "dead") and age >= STALE_CONTAINER_TTL:
+        return True
+    if state == "created" and age >= EPHEMERAL_CONTAINER_TTL:
+        return True
+    return False
+
+
+def _filter_containers(items, extract_fn):
+    """Exclude helper/hidden containers and identify stale ephemeral containers to prune."""
+    now = time.time()
+    extracted = [(item, *extract_fn(item, now)) for item in items]
+    running_compose_services = {
+        (labels.get("com.docker.compose.project", "").strip(), labels.get("com.docker.compose.service", "").strip())
+        for _, _, _, state, _, labels, _ in extracted
+        if state == "running" and labels.get("com.docker.compose.project", "").strip() and labels.get("com.docker.compose.service", "").strip()
+    }
+    visible = []
+    stale_ids = []
+    for item, cid, name, state, status, labels, created_ts in extracted:
+        if is_helper_container(name, labels):
+            continue
+        if is_stale_ephemeral_container(name, state, status, labels, running_compose_services, created_ts=created_ts, now=now):
+            if cid:
+                stale_ids.append(cid)
+            continue
+        visible.append(item)
+    return visible, stale_ids
+
+
+def prune_stale_containers(stale_ids):
+    """Automatically remove stale one-off/test/superseded containers from Docker."""
+    global _last_prune_time
+    if not AUTO_PRUNE_STALE or not stale_ids:
+        return []
+    now = time.monotonic()
+    with _prune_lock:
+        if now - _last_prune_time < 30.0:
+            return []
+        _last_prune_time = now
+    removed = []
+    use_socket = os.path.exists(DOCKER_SOCKET)
+    for cid in stale_ids:
+        if not cid or not re.fullmatch(r"[a-zA-Z0-9_.-]+", str(cid)):
+            continue
+        try:
+            if use_socket:
+                with closing(UnixHTTPConnection(timeout=5)) as conn:
+                    conn.request("DELETE", f"/containers/{cid}?v=0")
+                    resp = conn.getresponse()
+                    resp.read()
+                    if resp.status in (200, 204, 404):
+                        removed.append(cid)
+            elif shutil.which("docker"):
+                subprocess.run(
+                    ["docker", "rm", cid],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                    timeout=5,
+                )
+                removed.append(cid)
+        except Exception:
+            pass
+    return removed
+
+
 def _fetch_docker_metrics_socket():
     system = get_system_metrics()
     containers = docker_json("/containers/json?all=1")
     total_inventory = len(containers)
-    containers = [c for c in containers if (c.get("Labels") or {}).get("dockpit.hide", "").lower() != "true"]
+    containers, stale_ids = _filter_containers(
+        containers,
+        lambda c, _now: (
+            c.get("Id", ""),
+            (c.get("Names") or [c.get("Id", "")[:12]])[0].lstrip("/"),
+            c.get("State", ""),
+            c.get("Status", ""),
+            c.get("Labels") or {},
+            c.get("Created"),
+        ),
+    )
     running_ids = {c["Id"] for c in containers if c.get("State") == "running"}
     with _cpu_cache_lock:
         for cid in list(_container_cpu_cache):
@@ -942,8 +1105,18 @@ def _fetch_docker_metrics_socket():
     with ThreadPoolExecutor(max_workers=16) as pool:
         rows = list(pool.map(lambda c: fetch_single_container_stats(c, system["mem_total_bytes"], system["cpus"]), containers))
     snapshot = aggregate_snapshot(rows, system, "socket")
-    snapshot.update(hidden_containers=total_inventory - len(rows), inventory_total=total_inventory)
+    snapshot.update(hidden_containers=total_inventory - len(rows), inventory_total=total_inventory, _stale_ids=stale_ids)
     return snapshot
+
+
+def _extract_cli_container(container, now):
+    labels = parse_labels(container.get("Labels", ""))
+    name = container.get("Names", "")
+    name = name[0].lstrip("/") if isinstance(name, list) else name.lstrip("/")
+    state = container.get("State", "")
+    rf_age = parse_status_age_seconds(container.get("RunningFor", "")) if state == "created" else 0
+    created_ts = (now - rf_age) if rf_age > 0 else None
+    return container.get("ID", ""), name, state, container.get("Status", ""), labels, created_ts
 
 
 def _fetch_docker_metrics_subprocess():
@@ -952,12 +1125,12 @@ def _fetch_docker_metrics_subprocess():
         result = subprocess.run(["docker"] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True, timeout=20)
         return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     containers = read_cli(["ps", "--all", "--format", "{{json .}}"])
+    total_inventory = len(containers)
+    containers, stale_ids = _filter_containers(containers, _extract_cli_container)
     stats = {s["Name"]: s for s in read_cli(["stats", "--no-stream", "--format", "{{json .}}"])}
     rows = []
     for container in containers:
         labels = parse_labels(container.get("Labels", ""))
-        if labels.get("dockpit.hide", "").lower() == "true":
-            continue
         name = container.get("Names", "")
         name = name[0].lstrip("/") if isinstance(name, list) else name.lstrip("/")
         # Construct the same metadata as the socket backend without requesting stats.
@@ -978,7 +1151,7 @@ def _fetch_docker_metrics_subprocess():
         })
         rows.append(row)
     snapshot = aggregate_snapshot(rows, system, "cli")
-    snapshot.update(hidden_containers=len(containers) - len(rows), inventory_total=len(containers))
+    snapshot.update(hidden_containers=total_inventory - len(rows), inventory_total=total_inventory, _stale_ids=stale_ids)
     return snapshot
 
 
@@ -1000,9 +1173,12 @@ def poll_once():
         data = fetch_docker_metrics()
         if not data:
             raise RuntimeError("No Docker snapshot returned")
+        stale_ids = data.pop("_stale_ids", []) if isinstance(data, dict) else []
         with cache_lock:
             cached_data = data
             poll_status.update(last_attempt=attempted, last_success=data["timestamp"], last_error=None, backend=data["backend"])
+        if stale_ids:
+            prune_stale_containers(stale_ids)
         return True
     except Exception as error:
         # Keep the worker alive; do not log daemon payloads or command output.
@@ -1069,10 +1245,18 @@ def diagnostics_payload(data, status, stale, points):
 
 def sample_host_once():
     global host_sample
-    sample = host_sampler.read(PROC_DIR, time.time())
+    now = time.time()
+    sample = host_sampler.read(PROC_DIR, now)
     with cache_lock:
+        gpu = cached_data.get("system", {}).get("gpu") if isinstance(cached_data, dict) else None
+        if isinstance(gpu, dict):
+            if gpu.get("utilization_pct") is not None:
+                sample["host_gpu"] = gpu.get("utilization_pct")
+            if gpu.get("memory_used_bytes") is not None:
+                sample["host_vram"] = gpu.get("memory_used_bytes")
         host_sample = sample
         history.append(sample)
+        container_history.tracker.record_host(cached_data.get("system") if isinstance(cached_data, dict) else None, now, host_sample=sample)
 
 
 def background_host_sampler():
@@ -1257,19 +1441,22 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                     range_param = params.get("range", ["3600"])[0]
                     range_sec = 0 if range_param.lower() in ("0", "all") else max(0, int(range_param))
                     sort_by = params.get("sort", ["cpu"])[0].lower()
+                    group_by = params.get("group_by", ["container"])[0].lower()
+                    if group_by not in ("container", "stack"):
+                        raise ValueError()
                     limit = min(200, max(1, int(params.get("limit", ["50"])[0])))
                 except (ValueError, TypeError):
                     self.send_json({"error": "Invalid range or sort parameters"}, 400)
                     return
                 with cache_lock:
-                    res = container_history.get_top_resources(range_seconds=range_sec, sort_by=sort_by, limit=limit, now=time.time())
+                    res = container_history.get_top_resources(range_seconds=range_sec, sort_by=sort_by, limit=limit, now=time.time(), group_by=group_by)
                 self.send_json(res)
             elif path == "/api/history/container" or (path == "/api/history" and "container" in params):
                 name = params.get("name", [params.get("container", [""])[0]])[0]
                 try:
                     since = float(params.get("since", ["0"])[0])
                     range_sec = int(params.get("range", ["3600"])[0])
-                    if not 0 <= since <= time.time() + 60 or range_sec <= 0:
+                    if not 0 <= since <= time.time() + 60 or not 0 < range_sec <= 35 * 86400:
                         raise ValueError()
                 except ValueError:
                     self.send_json({"error": "Invalid history cursor or range"}, 400)
@@ -1297,7 +1484,7 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                                 "name": known_c.get("name"),
                                 "stack": known_c.get("stack", "Standalone"),
                                 "mem_limit_bytes": known_c.get("mem_limit_bytes", 0),
-                                "retention_seconds": 3600,
+                                "retention_seconds": max(3600, range_sec),
                                 "points": [],
                                 "cursor": since,
                                 "reset": False,
@@ -1318,7 +1505,7 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                 try:
                     since = float(params.get("since", ["0"])[0])
                     range_sec = int(params.get("range", ["3600"])[0])
-                    if not 0 <= since <= time.time() + 60 or range_sec <= 0:
+                    if not 0 <= since <= time.time() + 60 or not 0 < range_sec <= 35 * 86400:
                         raise ValueError()
                 except ValueError:
                     self.send_json({"error": "Invalid history cursor or range"}, 400)
@@ -1344,7 +1531,7 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
                             res = {
                                 "stack": name,
                                 "containers": c_names,
-                                "retention_seconds": 3600,
+                                "retention_seconds": max(3600, range_sec),
                                 "points": [],
                                 "cursor": since,
                                 "reset": False,
@@ -1360,11 +1547,28 @@ class DockerCockpitHandler(BaseHTTPRequestHandler):
             elif path == "/api/history":
                 try:
                     since = float(params.get("since", ["0"])[0])
-                    if not 0 <= since <= time.time() + 60:
+                    range_sec = int(params.get("range", ["3600"])[0])
+                    if not 0 <= since <= time.time() + 60 or not 0 < range_sec <= 35 * 86400:
                         raise ValueError()
                 except ValueError:
                     self.send_json({"error": "Invalid history cursor"}, 400)
                     return
+                if range_sec > 3600:
+                    db_points = container_history.tracker.get_host_history_series(time.time(), range_seconds=range_sec)
+                    if db_points:
+                        filtered = [p for p in db_points if p["timestamp"] > since]
+                        self.send_json({
+                            "retention_seconds": range_sec,
+                            "points": filtered,
+                            "reset": False,
+                            "cursor": filtered[-1]["timestamp"] if filtered else since,
+                            "source": "sqlite",
+                            "capacity": {
+                                "cpu_threads": data.get("system", {}).get("cpus") or os.cpu_count() or 1,
+                                "memory_bytes": sampled_host.get("mem_total_bytes") or data.get("system", {}).get("mem_total_bytes") or None,
+                            },
+                        })
+                        return
                 # A restart can put the client's cursor ahead of the new history.
                 reset = bool(points and since > points[-1]["timestamp"])
                 self.send_json({"retention_seconds": 3600, "points": [p for p in points if reset or p["timestamp"] > since],
