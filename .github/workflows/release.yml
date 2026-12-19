@@ -11,7 +11,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Validate release version and tests
         run: |
           python3 -c "import os; from dockpit import __version__; assert os.environ['GITHUB_REF_NAME'] == 'v' + __version__"
@@ -52,7 +52,7 @@ jobs:
     name: Published image (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Pull and test published image
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
